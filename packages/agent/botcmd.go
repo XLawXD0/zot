@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -217,6 +218,18 @@ func botRun(spec *botSpec, rawTail []string, version string) error {
 		return err
 	}
 
+	// The bot remembers its own setup: sessions default to $HOME when
+	// --cwd is absent, so it no longer has to be started from ~.
+	if args.CWD == "" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			args.CWD = home
+		}
+	}
+	// Cap memory to the 20 MiB target the bot already runs under
+	// (GOMEMLIMIT/GOGC env vars no longer needed to start it).
+	debug.SetMemoryLimit(20 << 20)
+	debug.SetGCPercent(20)
+
 	// Load the runtime catalog (cached discovery + models.json custom
 	// providers + API keys from env) before resolving the model. The TUI
 	// path does this in Run, but bot mode is dispatched earlier and would
@@ -229,6 +242,13 @@ func botRun(spec *botSpec, rawTail []string, version string) error {
 	resolved, err := Resolve(args, true)
 	if err != nil {
 		return err
+	}
+
+	// Remember the provider/model the bot was started with, so the next
+	// bare start reuses them instead of falling back to the TUI default
+	// (anthropic, which has no credentials here and kills the daemon).
+	if args.Provider != "" || args.Model != "" {
+		persistBotModel(resolved.Provider, resolved.Model)
 	}
 	reportSkillDiagnostics(os.Stderr, resolved.SkillDiagnostics)
 
@@ -455,6 +475,10 @@ to the agent the same way it would be from the tui. image attachments
 (photos or image/* documents) are passed to vision-capable models.
 telegram commands the bot handles directly: /help, /status, /stop.
 
+the bot remembers the last provider/model (saved to config.json on start
+and on /model switches), so "zot telegram-bot start" needs no flags after
+the first run. sessions default to $HOME unless --cwd is given.
+
 config & state:
   $ZOT_HOME/bot.json       # bot token + paired user (mode 0600)
   $ZOT_HOME/bot.pid        # pid of the running bot (written by run/start)
@@ -573,7 +597,6 @@ func telegramBotReset() error {
 	return nil
 }
 
-
 type botSessionState struct {
 	mu   sync.Mutex
 	sess *core.Session
@@ -645,6 +668,25 @@ func bindBotSessionCallbacks(ag *core.Agent, runner *bot.Runner, sessState *botS
 	}
 }
 
+// persistBotModel saves the bot's provider/model to config.json so the
+// next bare `zot telegram-bot start` (and the TUI) reuse them. Failures are
+// ignored — the bot must not die over a config write.
+func persistBotModel(providerName, model string) {
+	if providerName == "" || model == "" {
+		return
+	}
+	c, err := LoadConfig()
+	if err != nil {
+		return
+	}
+	if c.Provider == providerName && c.Model == model {
+		return
+	}
+	c.Provider = providerName
+	c.Model = model
+	_ = SaveConfig(c)
+}
+
 func botSwitchModel(runner *bot.Runner, args *Args, prov, model string, sessState *botSessionState) error {
 	m, err := provider.FindModel(prov, model)
 	if err != nil {
@@ -664,6 +706,7 @@ func botSwitchModel(runner *bot.Runner, args *Args, prov, model string, sessStat
 	ag.SetServiceTier(provider.ServiceTierAuto)
 	args.Provider = m.Provider
 	args.Model = m.ID
+	persistBotModel(next.Provider, next.Model)
 	runner.UpdateRuntimeConfig(next.Provider, next.Model, next.AuthMethod, next.CWD)
 	if s := sessState.get(); s != nil {
 		_ = s.UpdateModel(next.Provider, next.Model)
