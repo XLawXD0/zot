@@ -217,6 +217,14 @@ func botRun(spec *botSpec, rawTail []string, version string) error {
 		return err
 	}
 
+	// Load the runtime catalog (cached discovery + models.json custom
+	// providers + API keys from env) before resolving the model. The TUI
+	// path does this in Run, but bot mode is dispatched earlier and would
+	// otherwise resolve against the built-in catalog only, so a custom
+	// provider model is reported missing and Resolve falls back to the
+	// default model instead.
+	loadRuntimeCatalog()
+
 	// Bot mode always requires credentials (can't pop a /login dialog).
 	resolved, err := Resolve(args, true)
 	if err != nil {
