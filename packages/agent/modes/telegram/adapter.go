@@ -30,8 +30,9 @@ var defaultBotCommands = []BotCommand{
 	{Command: "menu", Description: "Menu tombol semua command"},
 	{Command: "help", Description: "Bantuan & daftar command"},
 	{Command: "status", Description: "Status agent & provider"},
-	{Command: "model", Description: "Lihat / ganti model"},
-	{Command: "addprovider", Description: "Tambah provider baru (link + key)"},
+	{Command: "model", Description: "Semua model (semua provider)"},
+	{Command: "addprovider", Description: "Tambah/ubah provider (pilih dari daftar)"},
+	{Command: "addmodel", Description: "Tambah ID model ke provider"},
 	{Command: "sessions", Description: "Daftar / pindah sesi"},
 	{Command: "rename", Description: "Ganti nama sesi"},
 	{Command: "new", Description: "Mulai sesi baru"},
@@ -384,7 +385,6 @@ func (a *Adapter) download(ctx context.Context, fileID, mime string) ([]byte, st
 
 	return data, mime, nil
 }
-
 
 type InlineKeyboardButton struct {
 	Text         string `json:"text"`

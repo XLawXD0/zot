@@ -57,6 +57,16 @@ type modelChoice struct {
 	ID       string
 }
 
+// pendingAddProvider tracks an /addprovider step-up flow: the bot asked for
+// a link and key (custom provider) or just a key (builtin provider) and the
+// next plain message in the channel is consumed as the answer instead of
+// becoming a prompt. name is empty for a brand-new provider.
+type pendingAddProvider struct {
+	name    string
+	builtin bool
+	baseURL string
+}
+
 // Runner is the protocol-agnostic bot engine.  It owns the turn queue,
 // dispatches prompts to the agent, and streams replies back through
 // the BotAdapter.
@@ -79,19 +89,24 @@ type Runner struct {
 	lastTurns     map[string][]string
 	lastReasoning map[string][]string
 	lastTiers     map[string][]string
+
+	modelPages      map[string]int
+	pendingProvider map[string]pendingAddProvider
 }
 
 // NewRunner creates a Runner wired to the given adapter and agent.
 func NewRunner(adapter BotAdapter, agent *core.Agent, cfg Config) *Runner {
 	return &Runner{
-		agent:         agent,
-		adapter:       adapter,
-		cfg:           cfg,
-		lastModels:    map[string][]modelChoice{},
-		lastSessions:  map[string][]string{},
-		lastTurns:     map[string][]string{},
-		lastReasoning: map[string][]string{},
-		lastTiers:     map[string][]string{},
+		agent:           agent,
+		adapter:         adapter,
+		cfg:             cfg,
+		lastModels:      map[string][]modelChoice{},
+		lastSessions:    map[string][]string{},
+		lastTurns:       map[string][]string{},
+		lastReasoning:   map[string][]string{},
+		lastTiers:       map[string][]string{},
+		modelPages:      map[string]int{},
+		pendingProvider: map[string]pendingAddProvider{},
 	}
 }
 
@@ -165,6 +180,9 @@ func (r *Runner) Run(ctx context.Context) error {
 
 // handleMessage is called by the adapter for every normal inbound message.
 func (r *Runner) handleMessage(msg InboundMessage) {
+	if r.consumePendingAddProvider(msg) {
+		return
+	}
 	r.queuePrompt(msg.ChannelID, msg.MessageID, msg.Text, msg.Images, false)
 }
 
@@ -192,6 +210,7 @@ func (r *Runner) queuePrompt(channelID, messageID, prompt string, images []provi
 
 // handleCommand is called by the adapter for built-in commands.
 func (r *Runner) handleCommand(cmd Command, msg InboundMessage) {
+	r.clearPendingAddProvider(msg.ChannelID)
 	_, args, _ := ParseCommandArgs(msg.Text)
 	r.dispatchCommand(cmd, args, msg)
 }
@@ -214,6 +233,8 @@ func (r *Runner) dispatchCommand(cmd Command, args []string, msg InboundMessage)
 		r.cmdRename(args, msg)
 	case CmdAddProvider:
 		r.cmdAddProvider(args, msg)
+	case CmdAddModel:
+		r.cmdAddModel(args, msg)
 	case CmdNew:
 		r.cmdNew(msg)
 	case CmdSession:
@@ -262,6 +283,7 @@ func (r *Runner) dispatchCommand(cmd Command, args []string, msg InboundMessage)
 func (r *Runner) handleCallback(msg InboundMessage) {
 	data := msg.Text
 	if strings.HasPrefix(data, "c:") {
+		r.clearPendingAddProvider(msg.ChannelID)
 		cmd, _, ok := ParseCommandArgs(strings.TrimPrefix(data, "c:"))
 		if !ok {
 			return
@@ -269,6 +291,11 @@ func (r *Runner) handleCallback(msg InboundMessage) {
 		r.dispatchCommand(cmd, nil, msg)
 		return
 	}
+	if strings.HasPrefix(data, "a:") {
+		r.callbackAddProvider(msg, strings.TrimPrefix(data, "a:"))
+		return
+	}
+	r.clearPendingAddProvider(msg.ChannelID)
 	kind, idx, ok := parseCallbackIndex(data)
 	if !ok {
 		return
@@ -276,6 +303,8 @@ func (r *Runner) handleCallback(msg InboundMessage) {
 	switch kind {
 	case "m":
 		r.callbackModel(msg, idx)
+	case "p":
+		r.callbackModelPage(msg, idx)
 	case "s":
 		r.callbackSession(msg, idx)
 	case "j":
@@ -578,7 +607,6 @@ func (r *Runner) sendStatus(channelID, messageID string) {
 	_ = r.adapter.Send(context.Background(), channelID, status, SendOptions{ReplyToMessageID: messageID})
 }
 
-
 type MenuButton struct {
 	Text string
 	Data string
@@ -616,10 +644,11 @@ func (r *Runner) sendHelp(channelID, messageID string) {
 	text := `kirim pesan apa saja dan saya teruskan ke zot. lampirkan gambar dan saya teruskan ke model.
 
 /menu — menu tombol
-/model [id] — lihat / ganti model
+/model [id] — semua model (semua provider), tombol next/prev
 /sessions [n] — daftar / pindah sesi
 /rename <nomor> <nama baru> — ganti nama sesi
-/addprovider <nama> <link> <key> — tambah provider baru
+/addprovider — tambah/ubah provider (pilih dari daftar, lalu kirim link+key)
+/addmodel <provider> <id...> — tambah ID model yang endpoint tidak daftarkan
 /new — sesi baru
 /session — info sesi aktif
 /clear — bersihkan transkrip
@@ -643,7 +672,6 @@ func (r *Runner) sendHelp(channelID, messageID string) {
 	_ = r.adapter.Send(context.Background(), channelID, text, SendOptions{ReplyToMessageID: messageID})
 }
 
-
 func (r *Runner) setLastModels(channelID string, list []modelChoice) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -656,6 +684,25 @@ func (r *Runner) takeLastModels(channelID string) []modelChoice {
 	list := r.lastModels[channelID]
 	delete(r.lastModels, channelID)
 	return list
+}
+
+func (r *Runner) peekLastModels(channelID string) []modelChoice {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.lastModels[channelID]
+}
+
+func (r *Runner) clearModelPicker(channelID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.lastModels, channelID)
+	delete(r.modelPages, channelID)
+}
+
+func (r *Runner) setModelPage(channelID string, page int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.modelPages[channelID] = page
 }
 
 func (r *Runner) setLastSessions(channelID string, list []string) {
@@ -722,7 +769,6 @@ func truncateRunes(s string, n int) string {
 	return string(r[:n]) + "…"
 }
 
-
 func (r *Runner) cmdModel(args []string, msg InboundMessage) {
 	if len(args) == 0 {
 		r.sendModelPicker(msg)
@@ -759,58 +805,181 @@ func (r *Runner) switchModelByID(arg string) (string, error) {
 }
 
 func (r *Runner) sendModelPicker(msg InboundMessage) {
-	prov, current, _, _ := r.RuntimeConfig()
-	models := provider.ModelsForProvider(prov)
-	if len(models) == 0 {
-		r.reply(msg.ChannelID, msg.MessageID, "tidak ada model untuk provider "+prov+".")
+	list := r.allAvailableModels()
+	if len(list) == 0 {
+		r.reply(msg.ChannelID, msg.MessageID, "tidak ada model dari provider yang terpasang. Tambah dulu dengan /addprovider.")
 		return
 	}
-	const maxModels = 30
-	shown := models
-	truncated := false
-	if len(shown) > maxModels {
-		shown = shown[:maxModels]
-		truncated = true
-	}
+	r.setLastModels(msg.ChannelID, list)
+	r.setModelPage(msg.ChannelID, 0)
 	if ms, ok := r.adapter.(menuSender); ok {
-		choices := make([]modelChoice, len(shown))
-		buttons := make([]MenuButton, len(shown))
-		for i, m := range shown {
-			choices[i] = modelChoice{Provider: m.Provider, ID: m.ID}
-			label := m.ID
-			if m.ID == current {
-				label += " ★"
-			}
-			buttons[i] = MenuButton{Text: label, Data: "m:" + strconv.Itoa(i+1)}
-		}
-		r.setLastModels(msg.ChannelID, choices)
-		text := "Pilih model (" + prov + ", saat ini: " + current + "):"
-		if truncated {
-			text += "\nmenampilkan " + strconv.Itoa(maxModels) + " dari " + strconv.Itoa(len(models)) + " — ketik /model <id> untuk yang lain."
-		}
-		if _, err := ms.SendMenu(context.Background(), msg.ChannelID, text, buttons, 1); err != nil {
+		if _, err := ms.SendMenu(context.Background(), msg.ChannelID, r.modelPickerText(list, 0), r.modelPageButtons(list, 0), 1); err != nil {
 			r.reply(msg.ChannelID, msg.MessageID, "gagal kirim daftar model: "+err.Error())
 		}
 		return
 	}
+	prov, current, _, _ := r.RuntimeConfig()
 	var sb strings.Builder
-	sb.WriteString("model provider " + prov + " (saat ini: " + current + "):\n")
-	for _, m := range shown {
+	sb.WriteString("model (semua provider, saat ini: " + prov + "/" + current + "):\n")
+	const maxShow = 30
+	for i, m := range list {
+		if i >= maxShow {
+			sb.WriteString("...dan " + strconv.Itoa(len(list)-maxShow) + " lagi — pakai /model <provider>/<id> untuk yang lain.\n")
+			break
+		}
 		mark := ""
-		if m.ID == current {
+		if m.Provider == prov && m.ID == current {
 			mark = " ★"
 		}
-		sb.WriteString("- " + m.ID + mark + "\n")
+		sb.WriteString("- " + m.Provider + "/" + m.ID + mark + "\n")
 	}
-	if truncated {
-		sb.WriteString("(menampilkan " + strconv.Itoa(maxModels) + " dari " + strconv.Itoa(len(models)) + ")\n")
-	}
-	sb.WriteString("ganti dengan /model <id>")
+	sb.WriteString("ganti dengan /model <provider>/<id>")
 	r.reply(msg.ChannelID, msg.MessageID, sb.String())
+}
+
+// allAvailableModels returns every model from every configured provider,
+// sorted by provider then id so paging rebuilds the same order. A provider
+// counts as configured when it is a user provider in models.json, the
+// current provider, has a key in auth.json, or has an API key env var.
+func (r *Runner) allAvailableModels() []modelChoice {
+	configured := map[string]bool{}
+	for name := range provider.CustomProviders() {
+		configured[name] = true
+	}
+	if prov, _, _, _ := r.RuntimeConfig(); prov != "" {
+		configured[prov] = true
+	}
+	if r.cfg.ZotHome != "" {
+		if creds, err := auth.NewStore(filepath.Join(r.cfg.ZotHome, "auth.json")).Load(); err == nil {
+			for name := range creds.AdditionalAPIKeyCreds {
+				if creds.AdditionalAPIKeyCreds[name].APIKey != "" {
+					configured[name] = true
+				}
+			}
+			if creds.Anthropic.APIKey != "" || creds.Anthropic.OAuth != nil {
+				configured["anthropic"] = true
+			}
+			if creds.OpenAI.APIKey != "" || creds.OpenAI.OAuth != nil {
+				configured["openai"] = true
+			}
+			if creds.Kimi.APIKey != "" {
+				configured["kimi"] = true
+			}
+			if creds.Google.APIKey != "" || creds.Google.OAuth != nil {
+				configured["google"] = true
+			}
+			if creds.DeepSeek.APIKey != "" {
+				configured["deepseek"] = true
+			}
+			if creds.GithubCopilot.APIKey != "" || creds.GithubCopilot.OAuth != nil {
+				configured["github-copilot"] = true
+			}
+		}
+	}
+	all := provider.Active()
+	for _, m := range all {
+		if !configured[m.Provider] && os.Getenv(apiKeyEnvVar(m.Provider)) != "" {
+			configured[m.Provider] = true
+		}
+	}
+	var out []modelChoice
+	for _, m := range all {
+		if !configured[m.Provider] {
+			continue
+		}
+		out = append(out, modelChoice{Provider: m.Provider, ID: m.ID})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Provider != out[j].Provider {
+			return out[i].Provider < out[j].Provider
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func apiKeyEnvVar(name string) string {
+	if name == "google" {
+		if os.Getenv("GEMINI_API_KEY") != "" {
+			return "GEMINI_API_KEY"
+		}
+		return "GOOGLE_API_KEY"
+	}
+	return strings.ToUpper(strings.ReplaceAll(name, "-", "_")) + "_API_KEY"
+}
+
+const modelPageSize = 10
+
+func (r *Runner) modelPickerText(list []modelChoice, page int) string {
+	prov, current, _, _ := r.RuntimeConfig()
+	pages := (len(list) + modelPageSize - 1) / modelPageSize
+	if pages < 1 {
+		pages = 1
+	}
+	return "Pilih model (semua provider, hal. " + strconv.Itoa(page+1) + "/" + strconv.Itoa(pages) + ", saat ini: " + prov + "/" + current + "):"
+}
+
+func (r *Runner) modelPageButtons(list []modelChoice, page int) []MenuButton {
+	prov, current, _, _ := r.RuntimeConfig()
+	start := page * modelPageSize
+	if start > len(list) {
+		start = 0
+	}
+	end := start + modelPageSize
+	if end > len(list) {
+		end = len(list)
+	}
+	buttons := []MenuButton{}
+	for i := start; i < end; i++ {
+		label := truncateRunes(list[i].Provider+"/"+list[i].ID, 40)
+		if list[i].Provider == prov && list[i].ID == current {
+			label += " ★"
+		}
+		buttons = append(buttons, MenuButton{Text: label, Data: "m:" + strconv.Itoa(i+1)})
+	}
+	pages := (len(list) + modelPageSize - 1) / modelPageSize
+	if page > 0 {
+		buttons = append(buttons, MenuButton{Text: "◀ Sebelumnya", Data: "p:" + strconv.Itoa(page)})
+	}
+	if page+1 < pages {
+		buttons = append(buttons, MenuButton{Text: "Berikutnya ▶", Data: "p:" + strconv.Itoa(page+2)})
+	}
+	return buttons
+}
+
+func (r *Runner) callbackModelPage(msg InboundMessage, n int) {
+	list := r.peekLastModels(msg.ChannelID)
+	if len(list) == 0 {
+		r.editPicker(msg, stalePickerText)
+		return
+	}
+	pages := (len(list) + modelPageSize - 1) / modelPageSize
+	page := n - 1
+	if page < 0 {
+		page = 0
+	}
+	if page >= pages {
+		page = pages - 1
+	}
+	r.setModelPage(msg.ChannelID, page)
+	ms, ok := r.adapter.(menuSender)
+	if !ok {
+		r.reply(msg.ChannelID, msg.MessageID, r.modelPickerText(list, page)+"\n/model untuk buka lagi.")
+		return
+	}
+	id, err := strconv.Atoi(msg.MessageID)
+	if err != nil || id == 0 {
+		r.reply(msg.ChannelID, msg.MessageID, r.modelPickerText(list, page)+"\n/model untuk buka lagi.")
+		return
+	}
+	if err := ms.EditMenu(context.Background(), msg.ChannelID, id, r.modelPickerText(list, page), r.modelPageButtons(list, page), 1); err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, r.modelPickerText(list, page)+"\n/model untuk buka lagi.")
+	}
 }
 
 func (r *Runner) callbackModel(msg InboundMessage, idx int) {
 	choices := r.takeLastModels(msg.ChannelID)
+	r.clearModelPicker(msg.ChannelID)
 	if idx > len(choices) {
 		r.editPicker(msg, stalePickerText)
 		return
@@ -830,7 +999,6 @@ func (r *Runner) callbackModel(msg InboundMessage, idx int) {
 	}
 	r.editPicker(msg, "model: "+ch.ID+" ("+ch.Provider+")")
 }
-
 
 func sessionDisplayName(path string) string {
 	if name, err := core.SessionName(path); err == nil && name != "" {
@@ -1036,11 +1204,15 @@ func upsertUserProvider(zotHome, name, baseURL string) error {
 	if file.Providers == nil {
 		file.Providers = map[string]provider.UserProvider{}
 	}
+	models := []provider.UserModel{}
+	if old, ok := file.Providers[name]; ok {
+		models = old.Models
+	}
 	file.Providers[name] = provider.UserProvider{
 		BaseURL:  baseURL,
 		API:      "openai",
 		Discover: true,
-		Models:   []provider.UserModel{},
+		Models:   models,
 	}
 	data, err := json.MarshalIndent(file, "", "  ")
 	if err != nil {
@@ -1054,16 +1226,190 @@ func upsertUserProvider(zotHome, name, baseURL string) error {
 }
 
 func (r *Runner) cmdAddProvider(args []string, msg InboundMessage) {
-	if len(args) != 3 {
-		r.reply(msg.ChannelID, msg.MessageID, "pakai: /addprovider <nama> <link> <key>\ncontoh: /addprovider rusher https://api.rusherai.com/v1 sk-...\nkey disimpan di auth.json — hapus pesan ini sesudahnya.")
+	if len(args) == 0 {
+		r.sendAddProviderPicker(msg)
 		return
 	}
+	if len(args) != 3 {
+		r.reply(msg.ChannelID, msg.MessageID, "pakai: /addprovider <nama> <link> <key>\ncontoh: /addprovider rusher https://api.rusherai.com/v1 sk-...\natau kirim /addprovider saja untuk pilih dari daftar.\nkey disimpan di auth.json — hapus pesan ini sesudahnya.")
+		return
+	}
+	r.addProviderCustom(args[0], args[1], args[2], msg)
+}
+
+// builtinAddProviderNames are the builtin providers that can be given a key
+// from Telegram (key only — the link is fixed by Zot).
+var builtinAddProviderNames = []string{"anthropic", "deepseek", "google", "kimi", "openai"}
+
+type userProviderInfo struct {
+	name    string
+	baseURL string
+}
+
+func (r *Runner) listUserProviders() []userProviderInfo {
+	if r.cfg.ZotHome == "" {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(r.cfg.ZotHome, "models.json"))
+	if err != nil {
+		return nil
+	}
+	var file provider.UserModelsFile
+	if err := json.Unmarshal(data, &file); err != nil {
+		return nil
+	}
+	var out []userProviderInfo
+	for name, p := range file.Providers {
+		out = append(out, userProviderInfo{name: name, baseURL: p.BaseURL})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
+	return out
+}
+
+func (r *Runner) sendAddProviderPicker(msg InboundMessage) {
+	users := r.listUserProviders()
+	have := map[string]bool{}
+	buttons := []MenuButton{}
+	for _, p := range users {
+		have[p.name] = true
+		buttons = append(buttons, MenuButton{Text: p.name, Data: "a:" + p.name})
+	}
+	for _, name := range builtinAddProviderNames {
+		if have[name] {
+			continue
+		}
+		buttons = append(buttons, MenuButton{Text: name + " (bawaan)", Data: "a:" + name})
+	}
+	buttons = append(buttons, MenuButton{Text: "＋ Provider baru", Data: "a:new"})
+	if ms, ok := r.adapter.(menuSender); ok {
+		if _, err := ms.SendMenu(context.Background(), msg.ChannelID, "Pilih provider untuk tambah/ubah key — atau provider baru:", buttons, 1); err != nil {
+			r.reply(msg.ChannelID, msg.MessageID, "gagal kirim daftar provider: "+err.Error())
+		}
+		return
+	}
+	var sb strings.Builder
+	sb.WriteString("provider yang sudah ada:\n")
+	for _, p := range users {
+		sb.WriteString("- " + p.name + "\n")
+	}
+	sb.WriteString("tambah dengan /addprovider <nama> <link> <key>")
+	r.reply(msg.ChannelID, msg.MessageID, sb.String())
+}
+
+func (r *Runner) callbackAddProvider(msg InboundMessage, name string) {
+	if name == "new" {
+		r.setPendingAddProvider(msg.ChannelID, pendingAddProvider{})
+		r.reply(msg.ChannelID, msg.MessageID, "kirim nama, link, dan key provider baru dalam satu pesan (dipisah spasi).\ncontoh: rusher https://api.rusherai.com/v1 sk-...\nkey disimpan di auth.json — hapus pesan itu sesudahnya.")
+		return
+	}
+	if builtinProviderNames[name] {
+		r.setPendingAddProvider(msg.ChannelID, pendingAddProvider{name: name, builtin: true})
+		r.reply(msg.ChannelID, msg.MessageID, "kirim key untuk "+name+" dalam satu pesan.\nkey disimpan di auth.json — hapus pesan itu sesudahnya.")
+		return
+	}
+	baseURL := ""
+	for _, p := range r.listUserProviders() {
+		if p.name == name {
+			baseURL = p.baseURL
+			break
+		}
+	}
+	if baseURL == "" {
+		r.reply(msg.ChannelID, msg.MessageID, "provider "+name+" tidak dikenal — kirim /addprovider lagi.")
+		return
+	}
+	r.setPendingAddProvider(msg.ChannelID, pendingAddProvider{name: name, baseURL: baseURL})
+	r.reply(msg.ChannelID, msg.MessageID, "kirim link dan key untuk "+name+" dalam satu pesan (dipisah spasi).\nlink lama: "+baseURL+" — kirim key saja untuk pakai link lama.\nkey disimpan di auth.json — hapus pesan itu sesudahnya.")
+}
+
+func (r *Runner) setPendingAddProvider(channelID string, p pendingAddProvider) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pendingProvider[channelID] = p
+}
+
+func (r *Runner) clearPendingAddProvider(channelID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.pendingProvider, channelID)
+}
+
+// consumePendingAddProvider handles the next plain message after an
+// /addprovider picker tap. It returns true when the message was consumed as
+// provider input (so it never becomes a prompt — the key must not reach the
+// agent or the session transcript).
+func (r *Runner) consumePendingAddProvider(msg InboundMessage) bool {
+	r.mu.Lock()
+	p, ok := r.pendingProvider[msg.ChannelID]
+	r.mu.Unlock()
+	if !ok {
+		return false
+	}
+	if len(msg.Images) > 0 {
+		r.clearPendingAddProvider(msg.ChannelID)
+		return false
+	}
+	if r.isBusy() {
+		r.reply(msg.ChannelID, msg.MessageID, "tunggu turn yang sedang jalan selesai dulu, lalu kirim lagi.")
+		return true
+	}
+	r.clearPendingAddProvider(msg.ChannelID)
+	fields := strings.Fields(msg.Text)
+	switch {
+	case p.builtin:
+		if len(fields) != 1 {
+			r.reply(msg.ChannelID, msg.MessageID, "kirim key-nya saja (satu baris, tanpa spasi). Kirim /addprovider lagi untuk ulang dari awal.")
+			return true
+		}
+		r.addProviderKey(p.name, fields[0], msg)
+	case p.name == "":
+		if len(fields) != 3 {
+			r.reply(msg.ChannelID, msg.MessageID, "formatnya: <nama> <link> <key> — kirim /addprovider lagi untuk ulang dari awal.")
+			return true
+		}
+		r.addProviderCustom(fields[0], fields[1], fields[2], msg)
+	default:
+		if len(fields) == 1 {
+			r.addProviderCustom(p.name, p.baseURL, fields[0], msg)
+		} else if len(fields) == 2 {
+			link := fields[0]
+			if link == "-" {
+				link = p.baseURL
+			}
+			r.addProviderCustom(p.name, link, fields[1], msg)
+		} else {
+			r.reply(msg.ChannelID, msg.MessageID, "formatnya: <link> <key> — atau key saja untuk pakai link lama. Kirim /addprovider lagi untuk ulang dari awal.")
+		}
+	}
+	return true
+}
+
+func (r *Runner) addProviderKey(name, key string, msg InboundMessage) {
 	if !r.requireIdle(msg) {
 		return
 	}
-	name := strings.ToLower(strings.TrimSpace(args[0]))
-	baseURL := strings.TrimSpace(args[1])
-	key := strings.TrimSpace(args[2])
+	if r.cfg.ZotHome == "" {
+		r.reply(msg.ChannelID, msg.MessageID, "ZotHome tidak diketahui — tambah provider dari VPS dulu.")
+		return
+	}
+	if key == "" {
+		r.reply(msg.ChannelID, msg.MessageID, "key tidak boleh kosong.")
+		return
+	}
+	if err := auth.NewStore(filepath.Join(r.cfg.ZotHome, "auth.json")).SetAPIKey(name, key); err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, "gagal simpan key: "+err.Error())
+		return
+	}
+	r.reply(msg.ChannelID, msg.MessageID, "key untuk "+name+" tersimpan. Buka /model untuk pilih modelnya.\n\nkey sudah tersimpan di auth.json — hapus pesan berisi key di atas dari chat.")
+}
+
+func (r *Runner) addProviderCustom(name, baseURL, key string, msg InboundMessage) {
+	if !r.requireIdle(msg) {
+		return
+	}
+	name = strings.ToLower(strings.TrimSpace(name))
+	baseURL = strings.TrimSpace(baseURL)
+	key = strings.TrimSpace(key)
 	if !validProviderName(name) {
 		r.reply(msg.ChannelID, msg.MessageID, "nama provider harus huruf kecil, angka, dan strip saja, misal: rusher.")
 		return
@@ -1124,6 +1470,82 @@ func (r *Runner) cmdAddProvider(args []string, msg InboundMessage) {
 	r.reply(msg.ChannelID, msg.MessageID, sb.String())
 }
 
+// cmdAddModel appends model ids to a user provider so they show in /model
+// even when the provider's /models endpoint does not list them (for example
+// DotAi, whose endpoint only returns 3 of the 8 Tier C models).
+func (r *Runner) cmdAddModel(args []string, msg InboundMessage) {
+	if len(args) < 2 {
+		r.reply(msg.ChannelID, msg.MessageID, "pakai: /addmodel <provider> <id1> [id2] ...\ncontoh: /addmodel dotai glm-5.3 deepseek-v4.1-flash kimi-k3\nmodel yang ditambahkan muncul di /model walau endpoint tidak mendaftarkannya.")
+		return
+	}
+	if !r.requireIdle(msg) {
+		return
+	}
+	name := strings.ToLower(strings.TrimSpace(args[0]))
+	if r.cfg.ZotHome == "" {
+		r.reply(msg.ChannelID, msg.MessageID, "ZotHome tidak diketahui — tambah model dari VPS dulu.")
+		return
+	}
+	path := filepath.Join(r.cfg.ZotHome, "models.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, "models.json tidak ditemukan — tambah provider dulu dengan /addprovider.")
+		return
+	}
+	var file provider.UserModelsFile
+	if err := json.Unmarshal(data, &file); err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, "models.json rusak: "+err.Error())
+		return
+	}
+	entry, ok := file.Providers[name]
+	if !ok {
+		r.reply(msg.ChannelID, msg.MessageID, "provider "+name+" belum ada — tambah dulu dengan /addprovider.")
+		return
+	}
+	have := map[string]bool{}
+	for _, m := range entry.Models {
+		have[m.ID] = true
+	}
+	added := []string{}
+	for _, id := range args[1:] {
+		id = strings.TrimSpace(id)
+		if id == "" || strings.Contains(id, "/") {
+			continue
+		}
+		if have[id] {
+			continue
+		}
+		have[id] = true
+		entry.Models = append(entry.Models, provider.UserModel{ID: id, Name: id})
+		added = append(added, id)
+	}
+	if len(added) == 0 {
+		r.reply(msg.ChannelID, msg.MessageID, "tidak ada model baru — semua ID itu sudah ada di "+name+" (atau tidak valid).")
+		return
+	}
+	file.Providers[name] = entry
+	out, err := json.MarshalIndent(file, "", "  ")
+	if err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, "gagal simpan models.json: "+err.Error())
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(out, '\n'), 0644); err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, "gagal simpan models.json: "+err.Error())
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, "gagal simpan models.json: "+err.Error())
+		return
+	}
+	models, _ := provider.LoadUserModelsWithWarnings(path)
+	provider.SetUserModels(models)
+	listed := provider.ModelsForProvider(name)
+	var sb strings.Builder
+	sb.WriteString("ditambahkan ke " + name + ": " + strings.Join(added, ", ") + "\n")
+	sb.WriteString(name + " sekarang punya " + strconv.Itoa(len(listed)) + " model — buka /model untuk lihat semuanya.")
+	r.reply(msg.ChannelID, msg.MessageID, sb.String())
+}
 
 func (r *Runner) sendSessionsPicker(msg InboundMessage) {
 	paths := r.listSessions()
@@ -1199,7 +1621,6 @@ func (r *Runner) callbackSession(msg InboundMessage, idx int) {
 	r.editPicker(msg, text)
 }
 
-
 func (r *Runner) cmdNew(msg InboundMessage) {
 	if !r.requireIdle(msg) {
 		return
@@ -1214,7 +1635,6 @@ func (r *Runner) cmdNew(msg InboundMessage) {
 	}
 	r.reply(msg.ChannelID, msg.MessageID, "sesi baru dimulai.")
 }
-
 
 func (r *Runner) cmdSession(args []string, msg InboundMessage) {
 	if len(args) > 0 {
@@ -1242,7 +1662,6 @@ func (r *Runner) cmdSession(args []string, msg InboundMessage) {
 	r.reply(msg.ChannelID, msg.MessageID, sb.String())
 }
 
-
 func (r *Runner) cmdClear(msg InboundMessage) {
 	if !r.requireIdle(msg) {
 		return
@@ -1250,7 +1669,6 @@ func (r *Runner) cmdClear(msg InboundMessage) {
 	r.CurrentAgent().SetMessages(nil)
 	r.reply(msg.ChannelID, msg.MessageID, "transkrip di memori dibersihkan. File sesi tidak diubah.")
 }
-
 
 func (r *Runner) cmdCompact(msg InboundMessage) {
 	if !r.requireIdle(msg) {
@@ -1279,7 +1697,6 @@ func (r *Runner) cmdCompact(msg InboundMessage) {
 	r.reply(msg.ChannelID, msg.MessageID, "compact selesai: "+strconv.Itoa(before)+" pesan → "+strconv.Itoa(after)+" pesan."+note)
 }
 
-
 func (r *Runner) cmdStudy(args []string, msg InboundMessage) {
 	arg := strings.Join(args, " ")
 	_, _, _, cwd := r.RuntimeConfig()
@@ -1304,7 +1721,6 @@ func buildStudyPrompt(arg, cwd string) string {
 	}
 	return "Read and understand everything in the directory " + display + "."
 }
-
 
 func (r *Runner) cmdReasoning(args []string, msg InboundMessage) {
 	if len(args) == 0 {
@@ -1401,7 +1817,6 @@ func (r *Runner) callbackReasoning(msg InboundMessage, idx int) {
 	}
 	r.editPicker(msg, text)
 }
-
 
 var fastTierOptions = []struct {
 	label string
@@ -1515,7 +1930,6 @@ func (r *Runner) callbackFast(msg InboundMessage, idx int) {
 	r.editPicker(msg, text)
 }
 
-
 func (r *Runner) cmdJail(locked bool, msg InboundMessage) {
 	if r.cfg.SetJail == nil {
 		r.reply(msg.ChannelID, msg.MessageID, "sandbox tidak tersedia di mode ini.")
@@ -1532,7 +1946,6 @@ func (r *Runner) cmdJail(locked bool, msg InboundMessage) {
 		r.reply(msg.ChannelID, msg.MessageID, "unjailed.")
 	}
 }
-
 
 func (r *Runner) userTurns() []string {
 	var turns []string
@@ -1633,7 +2046,6 @@ func (r *Runner) callbackJump(msg InboundMessage, idx int) {
 	r.queuePrompt(msg.ChannelID, "", text, nil, false)
 }
 
-
 func (r *Runner) cmdBtw(args []string, msg InboundMessage) {
 	prompt := strings.Join(args, " ")
 	if strings.TrimSpace(prompt) == "" {
@@ -1642,7 +2054,6 @@ func (r *Runner) cmdBtw(args []string, msg InboundMessage) {
 	}
 	r.queuePrompt(msg.ChannelID, msg.MessageID, prompt, nil, true)
 }
-
 
 func (r *Runner) cmdSettings(msg InboundMessage) {
 	ag := r.CurrentAgent()
@@ -1670,7 +2081,6 @@ func (r *Runner) cmdSettings(msg InboundMessage) {
 	r.reply(msg.ChannelID, msg.MessageID, strings.TrimSpace(sb.String()))
 }
 
-
 func (r *Runner) cmdLogout(args []string, msg InboundMessage) {
 	if r.cfg.Logout == nil {
 		r.reply(msg.ChannelID, msg.MessageID, "logout tidak tersedia di mode ini.")
@@ -1687,7 +2097,6 @@ func (r *Runner) cmdLogout(args []string, msg InboundMessage) {
 	}
 	r.reply(msg.ChannelID, msg.MessageID, text)
 }
-
 
 func (r *Runner) cmdSkills(msg InboundMessage) {
 	if r.cfg.ListSkills == nil {

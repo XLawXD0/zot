@@ -29,6 +29,7 @@ const (
 	CmdCallback    Command = 27
 	CmdRename      Command = 28
 	CmdAddProvider Command = 29
+	CmdAddModel    Command = 30
 )
 
 func ParseCommandArgs(text string) (Command, []string, bool) {
@@ -96,6 +97,8 @@ func ParseCommandArgs(text string) (Command, []string, bool) {
 		cmd = CmdRename
 	case "/addprovider":
 		cmd = CmdAddProvider
+	case "/addmodel":
+		cmd = CmdAddModel
 	default:
 		return 0, nil, false
 	}
