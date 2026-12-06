@@ -10,14 +10,18 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/patriceckhart/zot/packages/agent/modes/bot"
 	"github.com/patriceckhart/zot/packages/agent/modes/telegram"
+	"github.com/patriceckhart/zot/packages/agent/tools"
 	"github.com/patriceckhart/zot/packages/core"
 	"github.com/patriceckhart/zot/packages/provider"
+	"github.com/patriceckhart/zot/packages/provider/auth"
 	"golang.org/x/term"
 )
 
@@ -232,29 +236,11 @@ func botRun(spec *botSpec, rawTail []string, version string) error {
 
 	agent := resolved.NewAgent()
 
-	// Session: optional, same model as the tui. Persist so DMs build on
-	// prior context. --no-session disables.
-	var sess *core.Session
-	if !args.NoSess {
-		s, _, serr := openOrCreateSessionForBot(args, resolved, agent, version)
-		if serr == nil {
-			sess = s
-			agent.OnMessageAppended = func(msg provider.Message) {
-				_ = sess.AppendMessage(msg)
-			}
-			agent.OnUsage = func(u provider.Usage) {
-				_ = sess.AppendUsage(u, u)
-			}
-			agent.OnTranscriptCompacted = func(msgs []provider.Message) {
-				_ = sess.AppendCompaction(msgs)
-			}
-			defer sess.Close()
-		} else {
-			fmt.Fprintln(os.Stderr, "session:", serr)
-		}
-	}
-
 	var runner *bot.Runner
+	sessState := &botSessionState{}
+	sandboxState := &botSandboxState{}
+	sandboxState.set(resolved.Sandbox)
+
 	runner = bot.NewRunner(adapter, agent, bot.Config{
 		ZotHome:    ZotHome(),
 		Provider:   resolved.Provider,
@@ -270,13 +256,80 @@ func botRun(spec *botSpec, rawTail []string, version string) error {
 			if err != nil {
 				return err
 			}
-			agent.Client = next.NewClient()
-			agent.Model = next.Model
-			agent.MaxTokens = next.MaxOutput
+			ag := runner.CurrentAgent()
+			ag.Client = next.NewClient()
+			ag.Model = next.Model
+			ag.MaxTokens = next.MaxOutput
 			runner.UpdateRuntimeConfig(next.Provider, next.Model, next.AuthMethod, next.CWD)
 			return nil
 		},
+		SwitchModel: func(prov, model string) error {
+			return botSwitchModel(runner, &args, prov, model, sessState)
+		},
+		SwitchSession: func(path string) error {
+			return botSwitchSession(runner, path, sessState)
+		},
+		NewSession: func() error {
+			return botNewSession(runner, version, sessState)
+		},
+		CurrentSessionPath: func() string {
+			if s := sessState.get(); s != nil {
+				return s.Path
+			}
+			return ""
+		},
+		Logout: func(target string) (string, error) {
+			return botLogout(runner, target)
+		},
+		ChangeCWD: func(path string) error {
+			return botChangeCWD(runner, &args, path, version, sessState, sandboxState)
+		},
+		ListSkills: func() []string {
+			var lines []string
+			for _, sk := range userSkillSnapshot(args) {
+				if sk.Description != "" {
+					lines = append(lines, sk.Name+" — "+sk.Description)
+				} else {
+					lines = append(lines, sk.Name)
+				}
+			}
+			return lines
+		},
+		SetJail: func(locked bool) error {
+			sb := sandboxState.get()
+			if sb == nil {
+				return fmt.Errorf("sandbox not available in this build")
+			}
+			if locked {
+				sb.Lock()
+			} else {
+				sb.Unlock()
+			}
+			return nil
+		},
+		JailState: func() (bool, string) {
+			sb := sandboxState.get()
+			if sb == nil {
+				return false, ""
+			}
+			return sb.Locked(), sb.Root
+		},
 	})
+
+	if !args.NoSess {
+		s, _, serr := openOrCreateSessionForBot(args, resolved, agent, version)
+		if serr == nil {
+			sessState.set(s)
+			bindBotSessionCallbacks(agent, runner, sessState)
+			defer func() {
+				if cur := sessState.get(); cur != nil {
+					_ = cur.Close()
+				}
+			}()
+		} else {
+			fmt.Fprintln(os.Stderr, "session:", serr)
+		}
+	}
 
 	// Record our pid so `zot <sub> status` / `zot <sub> stop` can find us,
 	// regardless of whether we were started directly or via `start`.
@@ -509,5 +562,280 @@ func telegramBotReset() error {
 		return err
 	}
 	fmt.Println("removed", p)
+	return nil
+}
+
+
+type botSessionState struct {
+	mu   sync.Mutex
+	sess *core.Session
+}
+
+func (s *botSessionState) get() *core.Session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sess
+}
+
+func (s *botSessionState) set(sess *core.Session) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sess = sess
+}
+
+func (s *botSessionState) closeCurrent() {
+	s.mu.Lock()
+	cur := s.sess
+	s.sess = nil
+	s.mu.Unlock()
+	if cur != nil {
+		_ = cur.Close()
+	}
+}
+
+type botSandboxState struct {
+	mu      sync.Mutex
+	sandbox *tools.Sandbox
+}
+
+func (s *botSandboxState) get() *tools.Sandbox {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sandbox
+}
+
+func (s *botSandboxState) set(sb *tools.Sandbox) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sandbox = sb
+}
+
+func bindBotSessionCallbacks(ag *core.Agent, runner *bot.Runner, sessState *botSessionState) {
+	ag.OnMessageAppended = func(msg provider.Message) {
+		if runner != nil && runner.BtwActive() {
+			return
+		}
+		if s := sessState.get(); s != nil {
+			_ = s.AppendMessage(msg)
+		}
+	}
+	ag.OnUsage = func(u provider.Usage) {
+		if runner != nil && runner.BtwActive() {
+			return
+		}
+		if s := sessState.get(); s != nil {
+			_ = s.AppendUsage(u, u)
+		}
+	}
+	ag.OnTranscriptCompacted = func(msgs []provider.Message) {
+		if runner != nil && runner.BtwActive() {
+			return
+		}
+		if s := sessState.get(); s != nil {
+			_ = s.AppendCompaction(msgs)
+		}
+	}
+}
+
+func botSwitchModel(runner *bot.Runner, args *Args, prov, model string) error {
+	m, err := provider.FindModel(prov, model)
+	if err != nil {
+		return err
+	}
+	newArgs := *args
+	newArgs.Provider = m.Provider
+	newArgs.Model = m.ID
+	next, err := Resolve(newArgs, true)
+	if err != nil {
+		return err
+	}
+	ag := runner.CurrentAgent()
+	ag.Client = next.NewClient()
+	ag.Model = next.Model
+	ag.MaxTokens = next.MaxOutput
+	ag.SetServiceTier(provider.ServiceTierAuto)
+	args.Provider = m.Provider
+	args.Model = m.ID
+	runner.UpdateRuntimeConfig(next.Provider, next.Model, next.AuthMethod, next.CWD)
+	if s := sessState.get(); s != nil {
+		_ = s.UpdateModel(next.Provider, next.Model)
+	}
+	return nil
+}
+
+func botSwitchSession(runner *bot.Runner, path string, sessState *botSessionState) error {
+	s, msgs, err := core.OpenSession(path)
+	if err != nil {
+		return err
+	}
+	ag := runner.CurrentAgent()
+	sessState.closeCurrent()
+	ag.SetMessages(msgs)
+	bindAgentSession(ag, s)
+	sessState.set(s)
+	return nil
+}
+
+func botNewSession(runner *bot.Runner, version string, sessState *botSessionState) error {
+	prov, model, _, cwd := runner.RuntimeConfig()
+	ag := runner.CurrentAgent()
+	s, err := core.NewSession(ZotHome(), cwd, prov, model, version)
+	if err != nil {
+		return err
+	}
+	sessState.closeCurrent()
+	ag.SetMessages(nil)
+	ag.SetServiceTier(provider.ServiceTierAuto)
+	bindAgentSession(ag, s)
+	sessState.set(s)
+	return nil
+}
+
+func botLogout(runner *bot.Runner, target string) (string, error) {
+	mgr := auth.NewManager(AuthStoreFor())
+	store := mgr.Store()
+	if store == nil {
+		return "", fmt.Errorf("auth store is not available")
+	}
+	creds, err := store.Load()
+	if err != nil {
+		return "", fmt.Errorf("read auth store: %w", err)
+	}
+	baseProviders := []string{"anthropic", "openai", "openai-codex", "kimi", "google", "github-copilot"}
+	if target == "" {
+		var have []string
+		for _, p := range append(append([]string{}, baseProviders...), auth.APIKeyProviders()...) {
+			if creds.Has(p) && !slices.Contains(have, p) {
+				have = append(have, p)
+			}
+		}
+		for p := range creds.AdditionalAPIKeyCreds {
+			if !slices.Contains(have, p) {
+				have = append(have, p)
+			}
+		}
+		slices.Sort(have)
+		if len(have) == 0 {
+			return "tidak ada provider yang login.", nil
+		}
+		return "provider yang login: " + strings.Join(have, ", ") + ".\nPakai /logout <provider> atau /logout all.", nil
+	}
+	var providers []string
+	switch target {
+	case "all":
+		providers = append(append([]string{}, baseProviders...), auth.APIKeyProviders()...)
+		for p := range creds.AdditionalAPIKeyCreds {
+			if !slices.Contains(providers, p) {
+				providers = append(providers, p)
+			}
+		}
+		slices.Sort(providers)
+		providers = slices.Compact(providers)
+	case "anthropic", "openai", "openai-codex", "kimi", "google", "github-copilot":
+		providers = []string{target}
+	default:
+		if !creds.Has(target) && !slices.Contains(auth.APIKeyProviders(), target) {
+			return "", fmt.Errorf("unknown provider: %s", target)
+		}
+		providers = []string{target}
+	}
+	var errs []string
+	_, currentProvider, _, _ := runner.RuntimeConfig()
+	clearedCurrent := false
+	for _, p := range providers {
+		var err error
+		switch p {
+		case "openai":
+			err = store.ClearAPIKey("openai")
+		case "openai-codex":
+			err = store.ClearOAuth("openai")
+		default:
+			err = store.Clear(p)
+		}
+		if err != nil {
+			errs = append(errs, p+": "+err.Error())
+			continue
+		}
+		if p == currentProvider {
+			clearedCurrent = true
+		}
+	}
+	if len(errs) > 0 {
+		return "", fmt.Errorf("logout errors: %s", strings.Join(errs, "; "))
+	}
+	if clearedCurrent {
+		return "logged out dari " + strings.Join(providers, ", ") + ". Turn berikutnya akan gagal sampai login lagi dari VPS.", nil
+	}
+	return "logged out dari " + strings.Join(providers, ", ") + ".", nil
+}
+
+func botChangeCWD(runner *bot.Runner, args *Args, path string, version string, sessState *botSessionState, sandboxState *botSandboxState) error {
+	if path == "" {
+		return fmt.Errorf("empty path")
+	}
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		home, herr := os.UserHomeDir()
+		if herr != nil || home == "" {
+			return fmt.Errorf("cannot expand ~: %v", herr)
+		}
+		if path == "~" {
+			path = home
+		} else {
+			path = filepath.Join(home, path[2:])
+		}
+	}
+	if !filepath.IsAbs(path) {
+		_, _, _, cwd := runner.RuntimeConfig()
+		path = filepath.Join(cwd, path)
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("not a directory: %s", absPath)
+	}
+
+	oldAgent := runner.CurrentAgent()
+	if oldAgent == nil {
+		return fmt.Errorf("no agent running")
+	}
+
+	wasJailed := false
+	if sb := sandboxState.get(); sb != nil {
+		wasJailed = sb.Locked()
+	}
+
+	newArgs := *args
+	newArgs.CWD = absPath
+	next, err := Resolve(newArgs, true)
+	if err != nil {
+		return fmt.Errorf("rebuild agent: %v", err)
+	}
+	if wasJailed && next.Sandbox != nil {
+		next.Sandbox.Lock()
+	}
+
+	newAgent := next.NewAgent()
+	newAgent.Reasoning = oldAgent.Reasoning
+	newAgent.SetServiceTier(oldAgent.ServiceTier())
+	bindBotSessionCallbacks(newAgent, runner, sessState)
+
+	s, err := core.NewSession(ZotHome(), absPath, next.Provider, next.Model, version)
+	if err != nil {
+		return fmt.Errorf("open session: %v", err)
+	}
+
+	sessState.closeCurrent()
+	bindAgentSession(newAgent, s)
+	sessState.set(s)
+	runner.SwapAgent(newAgent)
+	runner.UpdateRuntimeConfig(next.Provider, next.Model, next.AuthMethod, next.CWD)
+	sandboxState.set(next.Sandbox)
+	args.CWD = absPath
 	return nil
 }
