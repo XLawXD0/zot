@@ -637,7 +637,7 @@ func bindBotSessionCallbacks(ag *core.Agent, runner *bot.Runner, sessState *botS
 	}
 }
 
-func botSwitchModel(runner *bot.Runner, args *Args, prov, model string) error {
+func botSwitchModel(runner *bot.Runner, args *Args, prov, model string, sessState *botSessionState) error {
 	m, err := provider.FindModel(prov, model)
 	if err != nil {
 		return err
