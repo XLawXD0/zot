@@ -2,11 +2,15 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/patriceckhart/zot/packages/core"
 	"github.com/patriceckhart/zot/packages/provider"
@@ -23,6 +27,16 @@ type Config struct {
 	AuthMethod   string
 	CWD          string
 	RefreshCreds func() error
+
+	SwitchModel        func(provider, model string) error
+	SwitchSession      func(path string) error
+	NewSession         func() error
+	CurrentSessionPath func() string
+	Logout             func(target string) (string, error)
+	ChangeCWD          func(path string) error
+	ListSkills         func() []string
+	SetJail            func(locked bool) error
+	JailState          func() (locked bool, root string)
 }
 
 // queuedTurn is an inbound message waiting to become a prompt.
@@ -31,6 +45,12 @@ type queuedTurn struct {
 	messageID string
 	prompt    string
 	images    []provider.ImageBlock
+	btw       bool
+}
+
+type modelChoice struct {
+	Provider string
+	ID       string
 }
 
 // Runner is the protocol-agnostic bot engine.  It owns the turn queue,
@@ -47,14 +67,27 @@ type Runner struct {
 	queue        []queuedTurn
 	lastCtxInput int
 	runCtx       context.Context // set at Run entry; used by goroutines
+
+	btwActive bool
+
+	lastModels    map[string][]modelChoice
+	lastSessions  map[string][]string
+	lastTurns     map[string][]string
+	lastReasoning map[string][]string
+	lastTiers     map[string][]string
 }
 
 // NewRunner creates a Runner wired to the given adapter and agent.
 func NewRunner(adapter BotAdapter, agent *core.Agent, cfg Config) *Runner {
 	return &Runner{
-		agent:   agent,
-		adapter: adapter,
-		cfg:     cfg,
+		agent:         agent,
+		adapter:       adapter,
+		cfg:           cfg,
+		lastModels:    map[string][]modelChoice{},
+		lastSessions:  map[string][]string{},
+		lastTurns:     map[string][]string{},
+		lastReasoning: map[string][]string{},
+		lastTiers:     map[string][]string{},
 	}
 }
 
@@ -69,6 +102,54 @@ func (r *Runner) UpdateRuntimeConfig(provider, model, authMethod, cwd string) {
 	r.cfg.CWD = cwd
 }
 
+func (r *Runner) CurrentAgent() *core.Agent {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.agent
+}
+
+func (r *Runner) SwapAgent(ag *core.Agent) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.agent = ag
+}
+
+func (r *Runner) RuntimeConfig() (provider, model, authMethod, cwd string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.cfg.Provider, r.cfg.Model, r.cfg.AuthMethod, r.cfg.CWD
+}
+
+func (r *Runner) BtwActive() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.btwActive
+}
+
+func (r *Runner) setBtw(active bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.btwActive = active
+}
+
+func (r *Runner) isBusy() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.busy
+}
+
+func (r *Runner) requireIdle(msg InboundMessage) bool {
+	if r.isBusy() {
+		r.reply(msg.ChannelID, msg.MessageID, "tunggu turn yang sedang jalan selesai dulu.")
+		return false
+	}
+	return true
+}
+
+func (r *Runner) reply(channelID, messageID, text string) {
+	_ = r.adapter.Send(context.Background(), channelID, text, SendOptions{ReplyToMessageID: messageID})
+}
+
 // Run starts the adapter's polling loop and blocks until ctx cancels.
 func (r *Runner) Run(ctx context.Context) error {
 	r.mu.Lock()
@@ -80,23 +161,26 @@ func (r *Runner) Run(ctx context.Context) error {
 
 // handleMessage is called by the adapter for every normal inbound message.
 func (r *Runner) handleMessage(msg InboundMessage) {
-	if msg.Text == "" && len(msg.Images) == 0 {
+	r.queuePrompt(msg.ChannelID, msg.MessageID, msg.Text, msg.Images, false)
+}
+
+func (r *Runner) queuePrompt(channelID, messageID, prompt string, images []provider.ImageBlock, btw bool) {
+	if prompt == "" && len(images) == 0 {
 		return
 	}
-
 	r.mu.Lock()
 	r.queue = append(r.queue, queuedTurn{
-		channelID: msg.ChannelID,
-		messageID: msg.MessageID,
-		prompt:    msg.Text,
-		images:    msg.Images,
+		channelID: channelID,
+		messageID: messageID,
+		prompt:    prompt,
+		images:    images,
+		btw:       btw,
 	})
 	idle := !r.busy
 	if idle {
 		r.busy = true
 	}
 	r.mu.Unlock()
-
 	if idle {
 		go r.drainQueue()
 	}
@@ -104,16 +188,120 @@ func (r *Runner) handleMessage(msg InboundMessage) {
 
 // handleCommand is called by the adapter for built-in commands.
 func (r *Runner) handleCommand(cmd Command, msg InboundMessage) {
+	_, args, _ := ParseCommandArgs(msg.Text)
+	r.dispatchCommand(cmd, args, msg)
+}
+
+func (r *Runner) dispatchCommand(cmd Command, args []string, msg InboundMessage) {
 	switch cmd {
 	case CmdStart, CmdHelp:
-		_ = r.adapter.Send(context.Background(), msg.ChannelID,
-			"send me any message and i'll forward it to zot. attach an image and i'll pass it to the model. commands: /status, /stop, or plain stop.",
-			SendOptions{ReplyToMessageID: msg.MessageID})
+		r.sendHelp(msg.ChannelID, msg.MessageID)
+	case CmdMenu:
+		r.sendMenu(msg.ChannelID)
 	case CmdStatus:
 		r.sendStatus(msg.ChannelID, msg.MessageID)
 	case CmdStop:
 		r.cancelActiveTurn(msg.ChannelID, msg.MessageID)
+	case CmdModel:
+		r.cmdModel(args, msg)
+	case CmdSessions:
+		r.cmdSessions(args, msg)
+	case CmdNew:
+		r.cmdNew(msg)
+	case CmdSession:
+		r.cmdSession(args, msg)
+	case CmdClear:
+		r.cmdClear(msg)
+	case CmdCompact:
+		r.cmdCompact(msg)
+	case CmdStudy:
+		r.cmdStudy(args, msg)
+	case CmdReasoning:
+		r.cmdReasoning(args, msg)
+	case CmdFast:
+		r.cmdFast(args, msg)
+	case CmdJail:
+		r.cmdJail(true, msg)
+	case CmdUnjail:
+		r.cmdJail(false, msg)
+	case CmdJump:
+		r.cmdJump(args, msg)
+	case CmdBtw:
+		r.cmdBtw(args, msg)
+	case CmdSettings:
+		r.cmdSettings(msg)
+	case CmdLogout:
+		r.cmdLogout(args, msg)
+	case CmdReloadExt:
+		r.reply(msg.ChannelID, msg.MessageID, "reload-ext tidak tersedia di mode bot — extension dimuat saat daemon start. Restart daemon dari VPS untuk memuat ulang extension.")
+	case CmdSkills:
+		r.cmdSkills(msg)
+	case CmdTelegram:
+		r.reply(msg.ChannelID, msg.MessageID, "telegram bridge hanya bisa diatur dari VPS (/telegram di TUI). Bot ini sudah terhubung.")
+	case CmdExit:
+		r.reply(msg.ChannelID, msg.MessageID, "/exit tidak tersedia di mode bot — watchdog akan menyalakan lagi daemonnya. Matikan bot dengan `zot telegram-bot stop` di VPS.")
+	case CmdLogin:
+		r.reply(msg.ChannelID, msg.MessageID, "login tidak bisa lewat chat — API key akan nyangkut di riwayat. Login tetap dari VPS (`zot` lalu /login).")
+	case CmdLlama:
+		r.reply(msg.ChannelID, msg.MessageID, "llama.cpp tidak terkonfigurasi di server ini, jadi /llama tidak tersedia.")
+	case CmdSwarm:
+		r.reply(msg.ChannelID, msg.MessageID, "swarm butuh supervisor TUI untuk agen latar — daemon tidak punya itu.")
+	case CmdCallback:
+		r.handleCallback(msg)
 	}
+}
+
+func (r *Runner) handleCallback(msg InboundMessage) {
+	data := msg.Text
+	if strings.HasPrefix(data, "c:") {
+		cmd, _, ok := ParseCommandArgs(strings.TrimPrefix(data, "c:"))
+		if !ok {
+			return
+		}
+		r.dispatchCommand(cmd, nil, msg)
+		return
+	}
+	kind, idx, ok := parseCallbackIndex(data)
+	if !ok {
+		return
+	}
+	switch kind {
+	case "m":
+		r.callbackModel(msg, idx)
+	case "s":
+		r.callbackSession(msg, idx)
+	case "j":
+		r.callbackJump(msg, idx)
+	case "r":
+		r.callbackReasoning(msg, idx)
+	case "f":
+		r.callbackFast(msg, idx)
+	}
+}
+
+func parseCallbackIndex(data string) (string, int, bool) {
+	if len(data) < 3 || data[1] != ':' {
+		return "", 0, false
+	}
+	n, err := strconv.Atoi(data[2:])
+	if err != nil || n < 1 {
+		return "", 0, false
+	}
+	return data[:1], n, true
+}
+
+const stalePickerText = "daftar sudah kedaluwarsa, kirim command-nya lagi."
+
+func (r *Runner) editPicker(msg InboundMessage, text string) {
+	id, err := strconv.Atoi(msg.MessageID)
+	if err == nil && id != 0 {
+		if ms, ok := r.adapter.(menuSender); ok {
+			if err := ms.EditMenu(context.Background(), msg.ChannelID, id, text, nil, 1); err == nil {
+				return
+			}
+		}
+	}
+	r.reply(msg.ChannelID, msg.MessageID, text)
 }
 
 // drainQueue runs queued turns one at a time until the queue is empty.
@@ -141,19 +329,72 @@ func (r *Runner) drainQueue() {
 				fmt.Fprintln(stderr(), "bot: refresh creds:", err)
 			}
 		}
+
 		r.runTurn(turnCtx, t)
 		cancel()
 	}
 }
 
+type progressEditor interface {
+	SendWithID(ctx context.Context, channelID, text string, opts SendOptions) (int, error)
+	Edit(ctx context.Context, channelID string, messageID int, text string) error
+}
+
 // runTurn sends the queued prompt to the agent and streams the reply.
 func (r *Runner) runTurn(ctx context.Context, t queuedTurn) {
+	ag := r.CurrentAgent()
 	stopWorking := r.adapter.IndicateWorking(ctx, t.channelID)
 	defer stopWorking()
+
+	if t.btw {
+		saved := ag.Messages()
+		r.setBtw(true)
+		defer func() {
+			ag.SetMessages(saved)
+			r.setBtw(false)
+		}()
+	}
 
 	var replyBuilder strings.Builder
 	var lastAssistantText string
 	var turnErr error
+
+	var editor progressEditor
+	var progressMsgID int
+	progressLines := []string{"⏳ working…"}
+	var lastProgressSent string
+	var lastProgressEdit time.Time
+	if ed, ok := r.adapter.(progressEditor); ok {
+		if id, err := ed.SendWithID(context.Background(), t.channelID, progressLines[0], SendOptions{}); err == nil && id != 0 {
+			editor = ed
+			progressMsgID = id
+			lastProgressSent = progressLines[0]
+		}
+	}
+	addProgressLine := func(line string) {
+		progressLines = append(progressLines, line)
+		if len(progressLines) > 26 {
+			progressLines = append(progressLines[:1], progressLines[2:]...)
+		}
+	}
+	updateProgress := func() {
+		if editor == nil || progressMsgID == 0 {
+			return
+		}
+		if time.Since(lastProgressEdit) < time.Second {
+			return
+		}
+		text := strings.Join(progressLines, "\n")
+		if text == lastProgressSent {
+			return
+		}
+		if err := editor.Edit(context.Background(), t.channelID, progressMsgID, text); err != nil {
+			fmt.Fprintln(stderr(), "bot: edit progress:", err)
+			return
+		}
+		lastProgressEdit = time.Now()
+		lastProgressSent = text
+	}
 
 	sink := func(ev core.AgentEvent) {
 		switch e := ev.(type) {
@@ -179,6 +420,26 @@ func (r *Runner) runTurn(ctx context.Context, t queuedTurn) {
 				lastAssistantText = sb.String()
 			}
 			replyBuilder.Reset()
+		case core.EvToolCall:
+			if line := toolProgressLine(e); line != "" {
+				if editor != nil && progressMsgID != 0 {
+					addProgressLine(line)
+					updateProgress()
+				} else {
+					_ = r.adapter.Send(context.Background(), t.channelID, line, SendOptions{})
+				}
+			}
+		case core.EvToolResult:
+			switch e.Status {
+			case "failed", "timed_out", "blocked", "cancelled":
+				line := "❌ " + e.Name + ": " + e.Status
+				if editor != nil && progressMsgID != 0 {
+					addProgressLine(line)
+					updateProgress()
+				} else {
+					_ = r.adapter.Send(context.Background(), t.channelID, line, SendOptions{})
+				}
+			}
 		case core.EvTurnEnd:
 			if e.Err != nil {
 				turnErr = e.Err
@@ -186,8 +447,17 @@ func (r *Runner) runTurn(ctx context.Context, t queuedTurn) {
 		}
 	}
 
-	if err := r.agent.Prompt(ctx, t.prompt, t.images, sink); err != nil {
+	if err := ag.Prompt(ctx, t.prompt, t.images, sink); err != nil {
 		turnErr = err
+	}
+
+	if editor != nil && progressMsgID != 0 {
+		if turnErr != nil {
+			addProgressLine("❌ error: " + turnErr.Error())
+		} else {
+			addProgressLine("✅ done")
+		}
+		_ = editor.Edit(context.Background(), t.channelID, progressMsgID, strings.Join(progressLines, "\n"))
 	}
 
 	reply := strings.TrimSpace(lastAssistantText)
@@ -207,11 +477,54 @@ func (r *Runner) runTurn(ctx context.Context, t queuedTurn) {
 	}
 }
 
+func toolProgressLine(e core.EvToolCall) string {
+	name := e.Name
+	if name == "" {
+		return ""
+	}
+	icon := "🔧"
+	switch name {
+	case "bash", "powershell":
+		icon = "⚙️"
+	case "read":
+		icon = "🔍"
+	case "edit", "write":
+		icon = "✏️"
+	}
+	arg := ""
+	if len(e.Args) > 0 {
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(e.Args, &m); err == nil {
+			for _, key := range []string{"command", "path", "file", "file_path", "filepath", "pattern", "url", "query", "input", "content"} {
+				if raw, ok := m[key]; ok {
+					var s string
+					if err := json.Unmarshal(raw, &s); err == nil {
+						if s = strings.TrimSpace(s); s != "" {
+							arg = s
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	if arg != "" {
+		arg = strings.ReplaceAll(arg, "\n", " ")
+		arg = strings.TrimSpace(arg)
+		if r := []rune(arg); len(r) > 120 {
+			arg = string(r[:120]) + "…"
+		}
+		return icon + " " + name + ": " + arg
+	}
+	return icon + " " + name
+}
+
 // cancelActiveTurn aborts the currently running turn, if any.
 func (r *Runner) cancelActiveTurn(channelID, messageID string) {
 	r.mu.Lock()
 	cancel := r.activeCtx
 	r.mu.Unlock()
+
 	opts := SendOptions{ReplyToMessageID: messageID}
 	if cancel != nil {
 		cancel()
@@ -242,7 +555,7 @@ func (r *Runner) sendStatus(channelID, messageID string) {
 		Provider:     providerName,
 		Model:        model,
 		CWD:          cwd,
-		Usage:        r.agent.Cost(),
+		Usage:        r.CurrentAgent().Cost(),
 		Subscription: authMethod == "oauth",
 		ContextUsed:  ctxUsed,
 		ContextMax:   ctxMax,
@@ -255,4 +568,881 @@ func (r *Runner) sendStatus(channelID, messageID string) {
 	}
 
 	_ = r.adapter.Send(context.Background(), channelID, status, SendOptions{ReplyToMessageID: messageID})
+}
+
+
+type MenuButton struct {
+	Text string
+	Data string
+}
+
+type menuSender interface {
+	SendMenu(ctx context.Context, channelID, text string, buttons []MenuButton, columns int) (int, error)
+	EditMenu(ctx context.Context, channelID string, messageID int, text string, buttons []MenuButton, columns int) error
+}
+
+func menuButtons() []MenuButton {
+	return []MenuButton{
+		{Text: "🤖 Model", Data: "c:/model"},
+		{Text: "🗂 Sessions", Data: "c:/sessions"},
+		{Text: "✨ New", Data: "c:/new"},
+		{Text: "🗜 Compact", Data: "c:/compact"},
+		{Text: "🧹 Clear", Data: "c:/clear"},
+		{Text: "📖 Study", Data: "c:/study"},
+		{Text: "🧩 Skills", Data: "c:/skills"},
+		{Text: "⚙️ Settings", Data: "c:/settings"},
+		{Text: "📊 Status", Data: "c:/status"},
+		{Text: "⏹ Stop", Data: "c:/stop"},
+	}
+}
+
+func (r *Runner) sendMenu(channelID string) {
+	if ms, ok := r.adapter.(menuSender); ok {
+		_, _ = ms.SendMenu(context.Background(), channelID, "Pilih command:", menuButtons(), 2)
+		return
+	}
+	r.reply(channelID, "", "menu (tombol tidak didukung adapter ini):\n/model, /sessions, /new, /compact, /clear, /study, /skills, /settings, /status, /stop")
+}
+
+func (r *Runner) sendHelp(channelID, messageID string) {
+	text := `kirim pesan apa saja dan saya teruskan ke zot. lampirkan gambar dan saya teruskan ke model.
+
+/menu — menu tombol
+/model [id] — lihat / ganti model
+/sessions [n] — daftar / pindah sesi
+/new — sesi baru
+/session — info sesi aktif
+/clear — bersihkan transkrip
+/compact — ringkas transkrip
+/study [path] — baca semua file di direktori
+/reasoning [level] — atur level reasoning
+/fast [on|off|ultrafast] — mode cepat
+/jail — kunci tool ke direktori ini
+/unjail — buka kunci tool
+/jump [n|teks] — kirim ulang turn lama
+/btw <teks> — tanya sampingan (tidak masuk sesi)
+/settings — lihat pengaturan
+/skills — daftar skill
+/logout [provider|all] — hapus kredensial
+/status — status agent
+/stop — hentikan turn yang sedang jalan`
+	if ms, ok := r.adapter.(menuSender); ok {
+		_, _ = ms.SendMenu(context.Background(), channelID, text, []MenuButton{{Text: "📋 Buka menu", Data: "c:/menu"}}, 1)
+		return
+	}
+	_ = r.adapter.Send(context.Background(), channelID, text, SendOptions{ReplyToMessageID: messageID})
+}
+
+
+func (r *Runner) setLastModels(channelID string, list []modelChoice) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lastModels[channelID] = list
+}
+
+func (r *Runner) takeLastModels(channelID string) []modelChoice {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	list := r.lastModels[channelID]
+	delete(r.lastModels, channelID)
+	return list
+}
+
+func (r *Runner) setLastSessions(channelID string, list []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lastSessions[channelID] = list
+}
+
+func (r *Runner) takeLastSessions(channelID string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	list := r.lastSessions[channelID]
+	delete(r.lastSessions, channelID)
+	return list
+}
+
+func (r *Runner) setLastTurns(channelID string, list []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lastTurns[channelID] = list
+}
+
+func (r *Runner) takeLastTurns(channelID string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	list := r.lastTurns[channelID]
+	delete(r.lastTurns, channelID)
+	return list
+}
+
+func (r *Runner) setLastReasoning(channelID string, list []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lastReasoning[channelID] = list
+}
+
+func (r *Runner) takeLastReasoning(channelID string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	list := r.lastReasoning[channelID]
+	delete(r.lastReasoning, channelID)
+	return list
+}
+
+func (r *Runner) setLastTiers(channelID string, list []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lastTiers[channelID] = list
+}
+
+func (r *Runner) takeLastTiers(channelID string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	list := r.lastTiers[channelID]
+	delete(r.lastTiers, channelID)
+	return list
+}
+
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
+
+func (r *Runner) cmdModel(args []string, msg InboundMessage) {
+	if len(args) == 0 {
+		r.sendModelPicker(msg)
+		return
+	}
+	if !r.requireIdle(msg) {
+		return
+	}
+	text, err := r.switchModelByID(args[0])
+	if err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, "gagal ganti model: "+err.Error())
+		return
+	}
+	r.reply(msg.ChannelID, msg.MessageID, text)
+}
+
+func (r *Runner) switchModelByID(arg string) (string, error) {
+	if r.cfg.SwitchModel == nil {
+		return "", fmt.Errorf("ganti model tidak tersedia di mode ini")
+	}
+	m, err := provider.FindModel("", arg)
+	if err != nil && strings.Contains(arg, "/") {
+		if i := strings.Index(arg, "/"); i > 0 {
+			m, err = provider.FindModel(arg[:i], arg[i+1:])
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	if err := r.cfg.SwitchModel(m.Provider, m.ID); err != nil {
+		return "", err
+	}
+	return "model: " + m.ID + " (" + m.Provider + ")", nil
+}
+
+func (r *Runner) sendModelPicker(msg InboundMessage) {
+	prov, current, _, _ := r.RuntimeConfig()
+	models := provider.ModelsForProvider(prov)
+	if len(models) == 0 {
+		r.reply(msg.ChannelID, msg.MessageID, "tidak ada model untuk provider "+prov+".")
+		return
+	}
+	const maxModels = 30
+	shown := models
+	truncated := false
+	if len(shown) > maxModels {
+		shown = shown[:maxModels]
+		truncated = true
+	}
+	if ms, ok := r.adapter.(menuSender); ok {
+		choices := make([]modelChoice, len(shown))
+		buttons := make([]MenuButton, len(shown))
+		for i, m := range shown {
+			choices[i] = modelChoice{Provider: m.Provider, ID: m.ID}
+			label := m.ID
+			if m.ID == current {
+				label += " ★"
+			}
+			buttons[i] = MenuButton{Text: label, Data: "m:" + strconv.Itoa(i+1)}
+		}
+		r.setLastModels(msg.ChannelID, choices)
+		text := "Pilih model (" + prov + ", saat ini: " + current + "):"
+		if truncated {
+			text += "\nmenampilkan " + strconv.Itoa(maxModels) + " dari " + strconv.Itoa(len(models)) + " — ketik /model <id> untuk yang lain."
+		}
+		if _, err := ms.SendMenu(context.Background(), msg.ChannelID, text, buttons, 1); err != nil {
+			r.reply(msg.ChannelID, msg.MessageID, "gagal kirim daftar model: "+err.Error())
+		}
+		return
+	}
+	var sb strings.Builder
+	sb.WriteString("model provider " + prov + " (saat ini: " + current + "):\n")
+	for _, m := range shown {
+		mark := ""
+		if m.ID == current {
+			mark = " ★"
+		}
+		sb.WriteString("- " + m.ID + mark + "\n")
+	}
+	if truncated {
+		sb.WriteString("(menampilkan " + strconv.Itoa(maxModels) + " dari " + strconv.Itoa(len(models)) + ")\n")
+	}
+	sb.WriteString("ganti dengan /model <id>")
+	r.reply(msg.ChannelID, msg.MessageID, sb.String())
+}
+
+func (r *Runner) callbackModel(msg InboundMessage, idx int) {
+	choices := r.takeLastModels(msg.ChannelID)
+	if idx > len(choices) {
+		r.editPicker(msg, stalePickerText)
+		return
+	}
+	if r.isBusy() {
+		r.editPicker(msg, "tunggu turn yang sedang jalan selesai dulu.")
+		return
+	}
+	ch := choices[idx-1]
+	if r.cfg.SwitchModel == nil {
+		r.editPicker(msg, "ganti model tidak tersedia di mode ini.")
+		return
+	}
+	if err := r.cfg.SwitchModel(ch.Provider, ch.ID); err != nil {
+		r.editPicker(msg, "gagal ganti model: "+err.Error())
+		return
+	}
+	r.editPicker(msg, "model: "+ch.ID+" ("+ch.Provider+")")
+}
+
+
+func sessionDisplayName(path string) string {
+	return strings.TrimSuffix(filepath.Base(path), ".jsonl")
+}
+
+func (r *Runner) listSessions() []string {
+	zotHome, _, _, cwd := r.RuntimeConfig()
+	return core.ListSessions(zotHome, cwd)
+}
+
+func (r *Runner) cmdSessions(args []string, msg InboundMessage) {
+	if len(args) == 0 {
+		r.sendSessionsPicker(msg)
+		return
+	}
+	if !r.requireIdle(msg) {
+		return
+	}
+	n, err := strconv.Atoi(args[0])
+	if err != nil || n < 1 {
+		r.reply(msg.ChannelID, msg.MessageID, "pakai nomor dari /sessions, misal /sessions 2.")
+		return
+	}
+	text, err := r.switchSessionByIndex(n)
+	if err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, err.Error())
+		return
+	}
+	r.reply(msg.ChannelID, msg.MessageID, text)
+}
+
+func (r *Runner) switchSessionByIndex(n int) (string, error) {
+	paths := r.listSessions()
+	if n > len(paths) {
+		return "", fmt.Errorf("tidak ada sesi nomor %d.", n)
+	}
+	return r.switchSessionByPath(paths[n-1])
+}
+
+func (r *Runner) switchSessionByPath(path string) (string, error) {
+	if r.cfg.SwitchSession == nil {
+		return "", fmt.Errorf("pindah sesi tidak tersedia di mode ini")
+	}
+	if err := r.cfg.SwitchSession(path); err != nil {
+		return "", err
+	}
+	return "pindah ke sesi " + sessionDisplayName(path), nil
+}
+
+func (r *Runner) sendSessionsPicker(msg InboundMessage) {
+	paths := r.listSessions()
+	if len(paths) == 0 {
+		r.reply(msg.ChannelID, msg.MessageID, "belum ada sesi tersimpan.")
+		return
+	}
+	const maxSessions = 15
+	shown := paths
+	truncated := false
+	if len(shown) > maxSessions {
+		shown = shown[:maxSessions]
+		truncated = true
+	}
+	active := ""
+	if r.cfg.CurrentSessionPath != nil {
+		active = r.cfg.CurrentSessionPath()
+	}
+	if ms, ok := r.adapter.(menuSender); ok {
+		buttons := make([]MenuButton, len(shown))
+		for i, p := range shown {
+			label := truncateRunes(sessionDisplayName(p), 40)
+			if p == active {
+				label += " ★"
+			}
+			buttons[i] = MenuButton{Text: label, Data: "s:" + strconv.Itoa(i+1)}
+		}
+		r.setLastSessions(msg.ChannelID, shown)
+		text := "Pilih sesi (terbaru dulu):"
+		if truncated {
+			text += "\nmenampilkan " + strconv.Itoa(maxSessions) + " dari " + strconv.Itoa(len(paths)) + "."
+		}
+		if _, err := ms.SendMenu(context.Background(), msg.ChannelID, text, buttons, 1); err != nil {
+			r.reply(msg.ChannelID, msg.MessageID, "gagal kirim daftar sesi: "+err.Error())
+		}
+		return
+	}
+	var sb strings.Builder
+	sb.WriteString("sesi (terbaru dulu):\n")
+	for i, p := range shown {
+		mark := ""
+		if p == active {
+			mark = " ★ aktif"
+		}
+		when := ""
+		if fi, err := os.Stat(p); err == nil {
+			when = " — " + fi.ModTime().Format("02 Jan 15:04")
+		}
+		sb.WriteString(strconv.Itoa(i+1) + ". " + sessionDisplayName(p) + mark + when + "\n")
+	}
+	if truncated {
+		sb.WriteString("(menampilkan " + strconv.Itoa(maxSessions) + " dari " + strconv.Itoa(len(paths)) + ")\n")
+	}
+	sb.WriteString("pindah dengan /sessions <nomor>")
+	r.reply(msg.ChannelID, msg.MessageID, sb.String())
+}
+
+func (r *Runner) callbackSession(msg InboundMessage, idx int) {
+	paths := r.takeLastSessions(msg.ChannelID)
+	if idx > len(paths) {
+		r.editPicker(msg, stalePickerText)
+		return
+	}
+	if r.isBusy() {
+		r.editPicker(msg, "tunggu turn yang sedang jalan selesai dulu.")
+		return
+	}
+	text, err := r.switchSessionByPath(paths[idx-1])
+	if err != nil {
+		r.editPicker(msg, err.Error())
+		return
+	}
+	r.editPicker(msg, text)
+}
+
+
+func (r *Runner) cmdNew(msg InboundMessage) {
+	if !r.requireIdle(msg) {
+		return
+	}
+	if r.cfg.NewSession == nil {
+		r.reply(msg.ChannelID, msg.MessageID, "sesi baru tidak tersedia di mode ini.")
+		return
+	}
+	if err := r.cfg.NewSession(); err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, "gagal mulai sesi baru: "+err.Error())
+		return
+	}
+	r.reply(msg.ChannelID, msg.MessageID, "sesi baru dimulai.")
+}
+
+
+func (r *Runner) cmdSession(args []string, msg InboundMessage) {
+	if len(args) > 0 {
+		r.reply(msg.ChannelID, msg.MessageID, "sub-perintah /session (timeline, export, import, fork, tree, copy-id) butuh dialog TUI dan tidak tersedia di bot.\nKetik /session tanpa argumen untuk info sesi aktif.")
+		return
+	}
+	ag := r.CurrentAgent()
+	prov, model, _, cwd := r.RuntimeConfig()
+	var sb strings.Builder
+	sb.WriteString("sesi aktif:\n")
+	if r.cfg.CurrentSessionPath != nil {
+		if p := r.cfg.CurrentSessionPath(); p != "" {
+			sb.WriteString("file: " + p + "\n")
+		}
+	}
+	if ag.SessionID != "" {
+		sb.WriteString("id: " + ag.SessionID + "\n")
+	}
+	if ag.SessionAlias != "" {
+		sb.WriteString("alias: " + ag.SessionAlias + "\n")
+	}
+	sb.WriteString("provider: " + prov + "\nmodel: " + model + "\n")
+	sb.WriteString("pesan: " + strconv.Itoa(len(ag.Messages())) + "\n")
+	sb.WriteString("cwd: " + cwd)
+	r.reply(msg.ChannelID, msg.MessageID, sb.String())
+}
+
+
+func (r *Runner) cmdClear(msg InboundMessage) {
+	if !r.requireIdle(msg) {
+		return
+	}
+	r.CurrentAgent().SetMessages(nil)
+	r.reply(msg.ChannelID, msg.MessageID, "transkrip di memori dibersihkan. File sesi tidak diubah.")
+}
+
+
+func (r *Runner) cmdCompact(msg InboundMessage) {
+	if !r.requireIdle(msg) {
+		return
+	}
+	ag := r.CurrentAgent()
+	before := len(ag.Messages())
+	if before <= 1 {
+		r.reply(msg.ChannelID, msg.MessageID, "tidak ada yang bisa diringkas (transkrip hampir kosong).")
+		return
+	}
+	keepTail := 4
+	if keepTail >= before {
+		keepTail = before - 1
+	}
+	_, stats, err := ag.CompactWithStats(context.Background(), keepTail, func(string) {})
+	if err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, "gagal compact: "+err.Error())
+		return
+	}
+	after := len(ag.Messages())
+	note := ""
+	if stats.SideFallback {
+		note = " (fallback side request)"
+	}
+	r.reply(msg.ChannelID, msg.MessageID, "compact selesai: "+strconv.Itoa(before)+" pesan → "+strconv.Itoa(after)+" pesan."+note)
+}
+
+
+func (r *Runner) cmdStudy(args []string, msg InboundMessage) {
+	arg := strings.Join(args, " ")
+	_, _, _, cwd := r.RuntimeConfig()
+	r.queuePrompt(msg.ChannelID, msg.MessageID, buildStudyPrompt(arg, cwd), nil, false)
+}
+
+func buildStudyPrompt(arg, cwd string) string {
+	arg = strings.TrimSpace(arg)
+	if arg == "" {
+		return "Read and understand everything in the current directory."
+	}
+	abs := arg
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(cwd, abs)
+	}
+	display := arg
+	if rel, err := filepath.Rel(cwd, abs); err == nil && !strings.HasPrefix(rel, "..") {
+		display = rel
+	}
+	if info, err := os.Stat(abs); err == nil && !info.IsDir() {
+		return "Read and understand the file " + display + "."
+	}
+	return "Read and understand everything in the directory " + display + "."
+}
+
+
+func (r *Runner) cmdReasoning(args []string, msg InboundMessage) {
+	if len(args) == 0 {
+		r.sendReasoningPicker(msg)
+		return
+	}
+	text, err := r.applyReasoningLevel(args[0])
+	if err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, err.Error())
+		return
+	}
+	r.reply(msg.ChannelID, msg.MessageID, text)
+}
+
+func (r *Runner) applyReasoningLevel(level string) (string, error) {
+	if level == "off" {
+		level = ""
+	}
+	prov, model, _, _ := r.RuntimeConfig()
+	m, err := provider.FindModel(prov, model)
+	if err != nil {
+		return "", fmt.Errorf("model saat ini tidak dikenal: %w", err)
+	}
+	levels := provider.AvailableReasoningLevels(m)
+	ok := false
+	for _, l := range levels {
+		if l == level {
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		return "", fmt.Errorf("level reasoning tidak didukung model ini. Pilihan: %s.", strings.Join(displayLevels(levels), ", "))
+	}
+	r.CurrentAgent().Reasoning = level
+	if level == "" {
+		return "reasoning: off.", nil
+	}
+	return "reasoning: " + level + ".", nil
+}
+
+func displayLevel(level string) string {
+	if level == "" {
+		return "off"
+	}
+	return level
+}
+
+func displayLevels(levels []string) []string {
+	out := make([]string, len(levels))
+	for i, l := range levels {
+		out[i] = displayLevel(l)
+	}
+	return out
+}
+
+func (r *Runner) sendReasoningPicker(msg InboundMessage) {
+	prov, model, _, _ := r.RuntimeConfig()
+	m, err := provider.FindModel(prov, model)
+	if err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, "model saat ini tidak dikenal: "+err.Error())
+		return
+	}
+	levels := provider.AvailableReasoningLevels(m)
+	current := r.CurrentAgent().Reasoning
+	if ms, ok := r.adapter.(menuSender); ok {
+		buttons := make([]MenuButton, len(levels))
+		for i, l := range levels {
+			label := displayLevel(l)
+			if l == current {
+				label += " ★"
+			}
+			buttons[i] = MenuButton{Text: label, Data: "r:" + strconv.Itoa(i+1)}
+		}
+		r.setLastReasoning(msg.ChannelID, levels)
+		if _, err := ms.SendMenu(context.Background(), msg.ChannelID, "Pilih level reasoning (saat ini: "+displayLevel(current)+"):", buttons, 3); err != nil {
+			r.reply(msg.ChannelID, msg.MessageID, "gagal kirim pilihan reasoning: "+err.Error())
+		}
+		return
+	}
+	r.reply(msg.ChannelID, msg.MessageID, "level reasoning untuk "+model+" (saat ini: "+displayLevel(current)+"): "+strings.Join(displayLevels(levels), ", ")+".\nGanti dengan /reasoning <level> (off untuk mematikan).")
+}
+
+func (r *Runner) callbackReasoning(msg InboundMessage, idx int) {
+	levels := r.takeLastReasoning(msg.ChannelID)
+	if idx > len(levels) {
+		r.editPicker(msg, stalePickerText)
+		return
+	}
+	text, err := r.applyReasoningLevel(levels[idx-1])
+	if err != nil {
+		r.editPicker(msg, err.Error())
+		return
+	}
+	r.editPicker(msg, text)
+}
+
+
+var fastTierOptions = []struct {
+	label string
+	value string
+}{
+	{"Off", "off"},
+	{"Fast", "on"},
+	{"Ultrafast", "ultrafast"},
+}
+
+func fastTierName(t provider.ServiceTier) string {
+	switch t {
+	case provider.ServiceTierPriority:
+		return "fast (priority)"
+	case provider.ServiceTierUltrafast:
+		return "ultrafast"
+	default:
+		return "off"
+	}
+}
+
+func (r *Runner) cmdFast(args []string, msg InboundMessage) {
+	if len(args) == 0 {
+		r.sendFastPicker(msg)
+		return
+	}
+	text, err := r.applyFastTier(args[0])
+	if err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, err.Error())
+		return
+	}
+	r.reply(msg.ChannelID, msg.MessageID, text)
+}
+
+func (r *Runner) applyFastTier(arg string) (string, error) {
+	prov, model, _, _ := r.RuntimeConfig()
+	if !provider.SupportsFastMode(prov, model) {
+		return "", fmt.Errorf("fast mode tidak tersedia untuk provider/model ini.")
+	}
+	var tier provider.ServiceTier
+	switch strings.ToLower(arg) {
+	case "on", "fast":
+		tier = provider.ServiceTierPriority
+	case "ultrafast":
+		tier = provider.ServiceTierUltrafast
+	case "off":
+		tier = provider.ServiceTierAuto
+	default:
+		return "", fmt.Errorf("pakai: /fast [on|off|ultrafast]")
+	}
+	r.CurrentAgent().SetServiceTier(tier)
+	switch tier {
+	case provider.ServiceTierPriority:
+		return "fast mode on (priority).", nil
+	case provider.ServiceTierUltrafast:
+		return "ultrafast requested.", nil
+	default:
+		return "fast mode off.", nil
+	}
+}
+
+func (r *Runner) sendFastPicker(msg InboundMessage) {
+	prov, model, _, _ := r.RuntimeConfig()
+	if !provider.SupportsFastMode(prov, model) {
+		r.reply(msg.ChannelID, msg.MessageID, "fast mode tidak tersedia untuk provider/model ini.")
+		return
+	}
+	current := fastTierName(r.CurrentAgent().ServiceTier())
+	if ms, ok := r.adapter.(menuSender); ok {
+		buttons := make([]MenuButton, len(fastTierOptions))
+		values := make([]string, len(fastTierOptions))
+		for i, opt := range fastTierOptions {
+			label := opt.label
+			if fastTierName(tierForFastValue(opt.value)) == current {
+				label += " ★"
+			}
+			buttons[i] = MenuButton{Text: label, Data: "f:" + strconv.Itoa(i+1)}
+			values[i] = opt.value
+		}
+		r.setLastTiers(msg.ChannelID, values)
+		if _, err := ms.SendMenu(context.Background(), msg.ChannelID, "Pilih tier (saat ini: "+current+"):", buttons, 3); err != nil {
+			r.reply(msg.ChannelID, msg.MessageID, "gagal kirim pilihan tier: "+err.Error())
+		}
+		return
+	}
+	r.reply(msg.ChannelID, msg.MessageID, "tier saat ini: "+current+".\nGanti dengan /fast [on|off|ultrafast].")
+}
+
+func tierForFastValue(value string) provider.ServiceTier {
+	switch value {
+	case "on":
+		return provider.ServiceTierPriority
+	case "ultrafast":
+		return provider.ServiceTierUltrafast
+	default:
+		return provider.ServiceTierAuto
+	}
+}
+
+func (r *Runner) callbackFast(msg InboundMessage, idx int) {
+	values := r.takeLastTiers(msg.ChannelID)
+	if idx > len(values) {
+		r.editPicker(msg, stalePickerText)
+		return
+	}
+	text, err := r.applyFastTier(values[idx-1])
+	if err != nil {
+		r.editPicker(msg, err.Error())
+		return
+	}
+	r.editPicker(msg, text)
+}
+
+
+func (r *Runner) cmdJail(locked bool, msg InboundMessage) {
+	if r.cfg.SetJail == nil {
+		r.reply(msg.ChannelID, msg.MessageID, "sandbox tidak tersedia di mode ini.")
+		return
+	}
+	if err := r.cfg.SetJail(locked); err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, "gagal: "+err.Error())
+		return
+	}
+	if locked {
+		_, _, _, cwd := r.RuntimeConfig()
+		r.reply(msg.ChannelID, msg.MessageID, "jailed ke "+cwd+" (tool tidak bisa menyentuh path di luar direktori ini).")
+	} else {
+		r.reply(msg.ChannelID, msg.MessageID, "unjailed.")
+	}
+}
+
+
+func (r *Runner) userTurns() []string {
+	var turns []string
+	for _, m := range r.CurrentAgent().Messages() {
+		if m.Role != provider.RoleUser {
+			continue
+		}
+		if text := messageText(m); text != "" {
+			turns = append(turns, text)
+		}
+	}
+	if len(turns) > 10 {
+		turns = turns[len(turns)-10:]
+	}
+	return turns
+}
+
+func messageText(m provider.Message) string {
+	var sb strings.Builder
+	for _, c := range m.Content {
+		if tb, ok := c.(provider.TextBlock); ok {
+			if sb.Len() > 0 {
+				sb.WriteString("\n")
+			}
+			sb.WriteString(tb.Text)
+		}
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+func (r *Runner) cmdJump(args []string, msg InboundMessage) {
+	if len(args) == 0 {
+		r.sendJumpPicker(msg)
+		return
+	}
+	turns := r.userTurns()
+	if len(turns) == 0 {
+		r.reply(msg.ChannelID, msg.MessageID, "belum ada turn sebelumnya.")
+		return
+	}
+	var text string
+	if n, err := strconv.Atoi(args[0]); err == nil {
+		if n < 1 || n > len(turns) {
+			r.reply(msg.ChannelID, msg.MessageID, "nomor turn tidak ada (1–"+strconv.Itoa(len(turns))+").")
+			return
+		}
+		text = turns[n-1]
+	} else {
+		q := strings.ToLower(strings.Join(args, " "))
+		for i := len(turns) - 1; i >= 0; i-- {
+			if strings.Contains(strings.ToLower(turns[i]), q) {
+				text = turns[i]
+				break
+			}
+		}
+		if text == "" {
+			r.reply(msg.ChannelID, msg.MessageID, "tidak ada turn yang mengandung \""+strings.Join(args, " ")+"\".")
+			return
+		}
+	}
+	r.queuePrompt(msg.ChannelID, msg.MessageID, text, nil, false)
+}
+
+func (r *Runner) sendJumpPicker(msg InboundMessage) {
+	turns := r.userTurns()
+	if len(turns) == 0 {
+		r.reply(msg.ChannelID, msg.MessageID, "belum ada turn sebelumnya.")
+		return
+	}
+	if ms, ok := r.adapter.(menuSender); ok {
+		buttons := make([]MenuButton, len(turns))
+		for i, t := range turns {
+			buttons[i] = MenuButton{Text: strconv.Itoa(i+1) + ". " + truncateRunes(strings.ReplaceAll(t, "\n", " "), 45), Data: "j:" + strconv.Itoa(i+1)}
+		}
+		r.setLastTurns(msg.ChannelID, turns)
+		if _, err := ms.SendMenu(context.Background(), msg.ChannelID, "Pilih turn untuk dikirim ulang:", buttons, 1); err != nil {
+			r.reply(msg.ChannelID, msg.MessageID, "gagal kirim daftar turn: "+err.Error())
+		}
+		return
+	}
+	var sb strings.Builder
+	sb.WriteString("10 turn terakhir:\n")
+	for i, t := range turns {
+		sb.WriteString(strconv.Itoa(i+1) + ". " + truncateRunes(strings.ReplaceAll(t, "\n", " "), 100) + "\n")
+	}
+	sb.WriteString("kirim ulang dengan /jump <nomor> atau /jump <teks>")
+	r.reply(msg.ChannelID, msg.MessageID, sb.String())
+}
+
+func (r *Runner) callbackJump(msg InboundMessage, idx int) {
+	turns := r.takeLastTurns(msg.ChannelID)
+	if idx > len(turns) {
+		r.editPicker(msg, stalePickerText)
+		return
+	}
+	text := turns[idx-1]
+	r.editPicker(msg, "▶ mengirim ulang turn "+strconv.Itoa(idx)+".")
+	r.queuePrompt(msg.ChannelID, "", text, nil, false)
+}
+
+
+func (r *Runner) cmdBtw(args []string, msg InboundMessage) {
+	prompt := strings.Join(args, " ")
+	if strings.TrimSpace(prompt) == "" {
+		r.reply(msg.ChannelID, msg.MessageID, "pakai: /btw <teks> — tanya sampingan yang tidak masuk sesi.")
+		return
+	}
+	r.queuePrompt(msg.ChannelID, msg.MessageID, prompt, nil, true)
+}
+
+
+func (r *Runner) cmdSettings(msg InboundMessage) {
+	ag := r.CurrentAgent()
+	prov, model, _, cwd := r.RuntimeConfig()
+	var sb strings.Builder
+	sb.WriteString("pengaturan (read-only):\n")
+	sb.WriteString("provider: " + prov + "\n")
+	sb.WriteString("model: " + model + "\n")
+	sb.WriteString("cwd: " + cwd + "\n")
+	sb.WriteString("reasoning: " + displayLevel(ag.Reasoning) + "\n")
+	sb.WriteString("tier: " + fastTierName(ag.ServiceTier()) + "\n")
+	if r.cfg.CurrentSessionPath != nil {
+		if p := r.cfg.CurrentSessionPath(); p != "" {
+			sb.WriteString("sesi: " + p + "\n")
+		}
+	}
+	if r.cfg.JailState != nil {
+		locked, root := r.cfg.JailState()
+		if locked {
+			sb.WriteString("sandbox: jailed (" + root + ")")
+		} else {
+			sb.WriteString("sandbox: unjailed")
+		}
+	}
+	r.reply(msg.ChannelID, msg.MessageID, strings.TrimSpace(sb.String()))
+}
+
+
+func (r *Runner) cmdLogout(args []string, msg InboundMessage) {
+	if r.cfg.Logout == nil {
+		r.reply(msg.ChannelID, msg.MessageID, "logout tidak tersedia di mode ini.")
+		return
+	}
+	target := ""
+	if len(args) > 0 {
+		target = args[0]
+	}
+	text, err := r.cfg.Logout(target)
+	if err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, "gagal logout: "+err.Error())
+		return
+	}
+	r.reply(msg.ChannelID, msg.MessageID, text)
+}
+
+
+func (r *Runner) cmdSkills(msg InboundMessage) {
+	if r.cfg.ListSkills == nil {
+		r.reply(msg.ChannelID, msg.MessageID, "daftar skill tidak tersedia di mode ini.")
+		return
+	}
+	lines := r.cfg.ListSkills()
+	if len(lines) == 0 {
+		r.reply(msg.ChannelID, msg.MessageID, "tidak ada skill yang ditemukan.")
+		return
+	}
+	r.reply(msg.ChannelID, msg.MessageID, "skill:\n"+strings.Join(lines, "\n"))
 }
