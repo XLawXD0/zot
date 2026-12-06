@@ -14,13 +14,39 @@ import (
 // Adapter implements bot.BotAdapter for Telegram.
 type Adapter struct {
 	Client *Client
-	Cfg    *Config // pointer so Run can mutate and persist
-	Save   func(Config) error
+
+	Cfg *Config
+
+	Save func(Config) error
 }
 
 // NewAdapter creates a Telegram adapter.
 func NewAdapter(client *Client, cfg *Config, save func(Config) error) *Adapter {
 	return &Adapter{Client: client, Cfg: cfg, Save: save}
+}
+
+var defaultBotCommands = []BotCommand{
+	{Command: "start", Description: "Mulai & pairing bot"},
+	{Command: "menu", Description: "Menu tombol semua command"},
+	{Command: "help", Description: "Bantuan & daftar command"},
+	{Command: "status", Description: "Status agent & provider"},
+	{Command: "model", Description: "Lihat / ganti model"},
+	{Command: "sessions", Description: "Daftar / pindah sesi"},
+	{Command: "new", Description: "Mulai sesi baru"},
+	{Command: "session", Description: "Info sesi aktif"},
+	{Command: "clear", Description: "Bersihkan transkrip"},
+	{Command: "compact", Description: "Ringkas transkrip"},
+	{Command: "study", Description: "Baca semua file di direktori"},
+	{Command: "reasoning", Description: "Atur level reasoning"},
+	{Command: "fast", Description: "Mode cepat on/off/ultrafast"},
+	{Command: "jail", Description: "Kunci tool ke direktori ini"},
+	{Command: "unjail", Description: "Buka kunci tool"},
+	{Command: "jump", Description: "Kirim ulang turn lama"},
+	{Command: "btw", Description: "Tanya sampingan (di luar sesi)"},
+	{Command: "settings", Description: "Lihat pengaturan"},
+	{Command: "skills", Description: "Daftar skill"},
+	{Command: "logout", Description: "Hapus kredensial provider"},
+	{Command: "stop", Description: "Hentikan turn yang sedang jalan"},
 }
 
 // Run drives the Telegram long-polling loop.  It performs initial
@@ -33,13 +59,16 @@ func (a *Adapter) Run(ctx context.Context,
 	if a.Cfg.BotToken == "" {
 		return fmt.Errorf("no bot token configured; run `zot bot setup` first")
 	}
+
 	me, err := a.Client.GetMe(ctx)
 	if err != nil {
 		return fmt.Errorf("getMe: %w", err)
 	}
+
 	if err := a.Client.DeleteWebhook(ctx, false); err != nil {
 		return fmt.Errorf("remove telegram webhook before polling: %w", err)
 	}
+
 	// Keep the stored username/id in sync with the actual bot.
 	if a.Cfg.BotID != me.ID || a.Cfg.BotUsername != me.Username {
 		a.Cfg.BotID = me.ID
@@ -48,10 +77,15 @@ func (a *Adapter) Run(ctx context.Context,
 	}
 
 	fmt.Printf("telegram bridge online as @%s (id=%d)\n", me.Username, me.ID)
+
 	if a.Cfg.AllowedUserID == 0 {
 		fmt.Println("no user paired yet — send /start to the bot from Telegram to claim it")
 	} else {
 		fmt.Printf("paired with telegram user id %d\n", a.Cfg.AllowedUserID)
+	}
+
+	if err := a.Client.SetMyCommands(ctx, defaultBotCommands); err != nil {
+		fmt.Fprintln(stderr(), "telegram: setMyCommands:", err)
 	}
 
 	return a.pollLoop(ctx, handler, commandHandler)
@@ -63,27 +97,35 @@ func (a *Adapter) pollLoop(ctx context.Context,
 	commandHandler func(bot.Command, bot.InboundMessage),
 ) error {
 	backoff := time.Second
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+
 		updates, err := a.Client.GetUpdates(ctx, a.Cfg.LastUpdateID+1, 30)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+
 			fmt.Fprintln(stderr(), "telegram: getUpdates error:", err)
+
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-time.After(backoff):
 			}
+
 			if backoff < 30*time.Second {
 				backoff *= 2
 			}
+
 			continue
 		}
+
 		backoff = time.Second
+
 		for _, u := range updates {
 			a.handleUpdate(ctx, u, handler, commandHandler)
 			a.Cfg.LastUpdateID = u.UpdateID
@@ -99,35 +141,51 @@ func (a *Adapter) handleUpdate(ctx context.Context, u Update,
 	handler func(bot.InboundMessage),
 	commandHandler func(bot.Command, bot.InboundMessage),
 ) {
+	if u.CallbackQuery != nil {
+		a.handleCallbackQuery(ctx, u.CallbackQuery, commandHandler)
+		return
+	}
+
 	msg := u.Message
+
 	if msg == nil {
 		msg = u.Edited
 	}
+
 	if msg == nil || msg.From == nil || msg.From.IsBot {
 		return
 	}
+
 	if msg.Chat.Type != "private" {
 		return
 	}
 
 	chanID := fmt.Sprintf("%d", msg.Chat.ID)
+
 	msgID := fmt.Sprintf("%d", msg.MessageID)
 
 	// Pairing: first user who sends /start claims the bridge.
 	text := strings.TrimSpace(msg.Text)
+
 	command, isCommand := bot.ParseCommand(text)
+
 	if a.Cfg.AllowedUserID == 0 {
 		if isCommand && command == bot.CmdStart {
 			a.Cfg.AllowedUserID = msg.From.ID
+
 			_ = a.Save(*a.Cfg)
+
 			_ = a.Client.SendMessage(ctx, msg.Chat.ID,
 				fmt.Sprintf("paired with @%s. send any message and i'll forward it to zot.", msg.From.Username),
 				msg.MessageID)
+
 			return
 		}
+
 		_ = a.Client.SendMessage(ctx, msg.Chat.ID,
 			"this bot isn't paired yet. send /start to claim it.",
 			msg.MessageID)
+
 		return
 	}
 
@@ -136,42 +194,53 @@ func (a *Adapter) handleUpdate(ctx context.Context, u Update,
 		_ = a.Client.SendMessage(ctx, msg.Chat.ID,
 			"this bot is paired with a different user.",
 			msg.MessageID)
+
 		return
 	}
 
 	inbound := bot.InboundMessage{
 		ChannelID: chanID,
+
 		MessageID: msgID,
 	}
 
 	// Built-in commands that bypass the agent.
 	if isCommand {
+		inbound.Text = text
 		commandHandler(command, inbound)
+
 		return
 	}
+
 	if bot.IsStopCommand(text) {
 		commandHandler(bot.CmdStop, inbound)
+
 		return
 	}
 
 	// Build the prompt: combine text + caption; download image attachments.
 	prompt := strings.TrimSpace(msg.Text)
+
 	if msg.Caption != "" {
 		if prompt != "" {
 			prompt += "\n"
 		}
+
 		prompt += msg.Caption
 	}
 
 	var images []provider.ImageBlock
+
 	if len(msg.Photo) > 0 {
 		largest := msg.Photo[len(msg.Photo)-1]
+
 		if data, mime, err := a.download(ctx, largest.FileID, ""); err == nil {
 			images = append(images, provider.ImageBlock{MimeType: mime, Data: data})
 		} else {
 			fmt.Fprintln(stderr(), "telegram: download photo:", err)
 		}
 	}
+
 	if msg.Document != nil && bot.IsImageMIME(msg.Document.MimeType) {
 		if data, mime, err := a.download(ctx, msg.Document.FileID, msg.Document.MimeType); err == nil {
 			images = append(images, provider.ImageBlock{MimeType: mime, Data: data})
@@ -179,7 +248,9 @@ func (a *Adapter) handleUpdate(ctx context.Context, u Update,
 	}
 
 	inbound.Text = prompt
+
 	inbound.Images = images
+
 	handler(inbound)
 }
 
@@ -187,36 +258,90 @@ func (a *Adapter) handleUpdate(ctx context.Context, u Update,
 // to int64.  Messages are chunked to 4000 runes (Telegram limit 4096).
 func (a *Adapter) Send(ctx context.Context, channelID, text string, opts bot.SendOptions) error {
 	chatID, err := strconv.ParseInt(channelID, 10, 64)
+
 	if err != nil {
 		return fmt.Errorf("invalid channelID %q: %w", channelID, err)
 	}
+
 	replyTo := 0
+
 	if opts.ReplyToMessageID != "" {
 		if n, err := strconv.Atoi(opts.ReplyToMessageID); err == nil {
 			replyTo = n
 		}
 	}
+
 	for _, chunk := range bot.ChunkMessage(text, 4000) {
 		if err := a.Client.SendMessage(ctx, chatID, chunk, replyTo); err != nil {
 			return err
 		}
+
 		// Only the first chunk should be threaded under the original message.
 		replyTo = 0
 	}
+
 	return nil
+}
+
+func (a *Adapter) SendWithID(ctx context.Context, channelID, text string, opts bot.SendOptions) (int, error) {
+	chatID, err := strconv.ParseInt(channelID, 10, 64)
+
+	if err != nil {
+		return 0, fmt.Errorf("invalid channelID %q: %w", channelID, err)
+	}
+
+	replyTo := 0
+
+	if opts.ReplyToMessageID != "" {
+		if n, err := strconv.Atoi(opts.ReplyToMessageID); err == nil {
+			replyTo = n
+		}
+	}
+
+	chunks := bot.ChunkMessage(text, 4000)
+	if len(chunks) == 0 {
+		return 0, nil
+	}
+
+	msg, err := a.Client.SendMessageWithID(ctx, chatID, chunks[0], replyTo)
+	if err != nil {
+		return 0, err
+	}
+
+	for _, chunk := range chunks[1:] {
+		if err := a.Client.SendMessage(ctx, chatID, chunk, 0); err != nil {
+			return msg.MessageID, err
+		}
+	}
+
+	return msg.MessageID, nil
+}
+
+func (a *Adapter) Edit(ctx context.Context, channelID string, messageID int, text string) error {
+	chatID, err := strconv.ParseInt(channelID, 10, 64)
+
+	if err != nil {
+		return fmt.Errorf("invalid channelID %q: %w", channelID, err)
+	}
+
+	return a.Client.EditMessageText(ctx, chatID, messageID, text)
 }
 
 // IndicateWorking keeps Telegram's "typing..." indicator alive until
 // the returned stop function is called.
 func (a *Adapter) IndicateWorking(ctx context.Context, channelID string) (stop func()) {
 	chatID, err := strconv.ParseInt(channelID, 10, 64)
+
 	if err != nil {
 		return func() {}
 	}
+
 	tctx, cancel := context.WithCancel(ctx)
+
 	go func() {
 		for {
 			_ = a.Client.SendChatAction(tctx, chatID, "typing")
+
 			select {
 			case <-tctx.Done():
 				return
@@ -224,6 +349,7 @@ func (a *Adapter) IndicateWorking(ctx context.Context, channelID string) (stop f
 			}
 		}
 	}()
+
 	return cancel
 }
 
@@ -232,21 +358,97 @@ func (a *Adapter) StatusText() string {
 	if a.Cfg.BotUsername != "" {
 		return "@" + a.Cfg.BotUsername
 	}
+
 	return ""
 }
 
 // download fetches a file from Telegram and returns bytes + mime.
 func (a *Adapter) download(ctx context.Context, fileID, mime string) ([]byte, string, error) {
 	f, err := a.Client.GetFile(ctx, fileID)
+
 	if err != nil {
 		return nil, "", err
 	}
+
 	data, err := a.Client.DownloadFile(ctx, f.FilePath)
+
 	if err != nil {
 		return nil, "", err
 	}
+
 	if mime == "" {
 		mime = bot.GuessImageMIME(f.FilePath)
 	}
+
 	return data, mime, nil
+}
+
+
+type InlineKeyboardButton struct {
+	Text         string `json:"text"`
+	CallbackData string `json:"callback_data"`
+}
+
+type InlineKeyboardMarkup struct {
+	InlineKeyboard [][]InlineKeyboardButton `json:"inline_keyboard"`
+}
+
+func buildMenuKeyboard(buttons []bot.MenuButton, columns int) InlineKeyboardMarkup {
+	if columns < 1 {
+		columns = 1
+	}
+	rows := [][]InlineKeyboardButton{}
+	for i := 0; i < len(buttons); i += columns {
+		end := i + columns
+		if end > len(buttons) {
+			end = len(buttons)
+		}
+		row := make([]InlineKeyboardButton, 0, end-i)
+		for _, b := range buttons[i:end] {
+			row = append(row, InlineKeyboardButton{Text: b.Text, CallbackData: b.Data})
+		}
+		rows = append(rows, row)
+	}
+	return InlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func (a *Adapter) SendMenu(ctx context.Context, channelID, text string, buttons []bot.MenuButton, columns int) (int, error) {
+	chatID, err := strconv.ParseInt(channelID, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid channelID %q: %w", channelID, err)
+	}
+	msg, err := a.Client.SendMessageWithMarkup(ctx, chatID, text, 0, buildMenuKeyboard(buttons, columns))
+	if err != nil {
+		return 0, err
+	}
+	return msg.MessageID, nil
+}
+
+func (a *Adapter) EditMenu(ctx context.Context, channelID string, messageID int, text string, buttons []bot.MenuButton, columns int) error {
+	chatID, err := strconv.ParseInt(channelID, 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid channelID %q: %w", channelID, err)
+	}
+	return a.Client.EditMessageTextWithMarkup(ctx, chatID, messageID, text, buildMenuKeyboard(buttons, columns))
+}
+
+func (a *Adapter) handleCallbackQuery(ctx context.Context, cq *CallbackQuery, commandHandler func(bot.Command, bot.InboundMessage)) {
+	if a.Cfg.AllowedUserID == 0 {
+		_ = a.Client.AnswerCallbackQuery(ctx, cq.ID, "bot belum pairing, kirim /start dulu.")
+		return
+	}
+	if cq.From == nil || cq.From.ID != a.Cfg.AllowedUserID {
+		_ = a.Client.AnswerCallbackQuery(ctx, cq.ID, "bot ini sudah dipasangkan dengan pengguna lain.")
+		return
+	}
+	if cq.Message == nil {
+		_ = a.Client.AnswerCallbackQuery(ctx, cq.ID, "")
+		return
+	}
+	_ = a.Client.AnswerCallbackQuery(ctx, cq.ID, "")
+	commandHandler(bot.CmdCallback, bot.InboundMessage{
+		ChannelID: fmt.Sprintf("%d", cq.Message.Chat.ID),
+		MessageID: fmt.Sprintf("%d", cq.Message.MessageID),
+		Text:      cq.Data,
+	})
 }
