@@ -519,6 +519,7 @@ type Interactive struct {
 	dirty            chan struct{}
 	modelRefresh     chan modelRefreshResult
 	startupPreDone   chan startupPreResult
+	tgbotStartDone   chan tgbotStartResult
 	cancelTurn       context.CancelFunc
 	scrollOffset     int // rows from the bottom; 0 = pinned to latest
 	prevScrollOffset int // last value redraw snapped against; tracks intent
@@ -779,6 +780,7 @@ func NewInteractive(cfg InteractiveConfig) *Interactive {
 		dirty:             make(chan struct{}, 8),
 		modelRefresh:      make(chan modelRefreshResult, 1),
 		startupPreDone:    make(chan startupPreResult, 1),
+		tgbotStartDone:    make(chan tgbotStartResult, 1),
 		dialog:            newLoginDialog(),
 		modelDialog:       newModelDialog(),
 		llamaDialog:       newLlamaDialog(),
@@ -948,6 +950,11 @@ func (i *Interactive) Run(ctx context.Context) error {
 		i.dialog.Open(i.cfg.ZotHome)
 	}
 
+	// If the Telegram bot daemon is already running, say so under the
+	// welcome banner so the user sees it on entry without typing
+	// /telegram status first.
+	i.tgbotStartupNote()
+
 	// Input goroutine. Buffered generously so a drag-drop that the
 	// terminal delivers as a burst of single-character key events
 	// (no bracketed paste) can be drained in one main-loop pass
@@ -1067,6 +1074,17 @@ func (i *Interactive) Run(ctx context.Context) error {
 			i.invalidate()
 		case result := <-i.modelRefresh:
 			i.openModelPickerAfterRefresh(result.err)
+			i.invalidate()
+		case result := <-i.tgbotStartDone:
+			i.mu.Lock()
+			if result.ok {
+				i.statusOK = fmt.Sprintf("telegram: bot daemon aktif (pid %d) — %s", result.pid, result.note)
+				i.statusErr = ""
+			} else {
+				i.statusErr = "telegram: bot daemon gagal start — cek " + telegram.LogPath(i.cfg.ZotHome)
+				i.statusOK = ""
+			}
+			i.mu.Unlock()
 			i.invalidate()
 		case result := <-i.startupPreDone:
 			i.applyStartupPreResult(result)
@@ -5205,6 +5223,8 @@ func (i *Interactive) runSlash(ctx context.Context, cmd string) (done bool) {
 			break
 		}
 		i.openTelegramDialog()
+	case "/tgbot":
+		i.doTgbot(parts[1:])
 	case "/session":
 		if len(parts) >= 2 {
 			action := parts[1]
@@ -7178,7 +7198,7 @@ func (i *Interactive) telegramConnect() {
 	// user can `zot telegram-bot stop` first, then /telegram connect.
 	if pid, alive, _ := telegram.IsRunning(i.cfg.ZotHome); alive && pid > 0 {
 		i.mu.Lock()
-		i.statusErr = fmt.Sprintf("telegram: bot daemon already running (pid %d). stop it with `zot telegram-bot stop` first.", pid)
+		i.statusErr = fmt.Sprintf("telegram: bot daemon already running (pid %d). stop it with /tgbot stop first.", pid)
 		i.mu.Unlock()
 		i.invalidate()
 		return

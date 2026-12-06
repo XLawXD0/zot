@@ -380,6 +380,34 @@ func botRun(spec *botSpec, rawTail []string, version string) error {
 // openOrCreateSessionForBot reuses the same logic as interactive mode
 // but never prompts (no TTY picker); falls back to latest or new.
 func openOrCreateSessionForBot(args Args, r Resolved, ag *core.Agent, version string) (*core.Session, []any, error) {
+	if args.Session != "" {
+		s, msgs, err := core.OpenSession(args.Session)
+		if err != nil && errors.Is(err, os.ErrNotExist) {
+			s, err = core.NewSessionAtPath(args.Session, args.CWD, r.Provider, r.Model, version)
+			msgs = nil
+		}
+		if err == nil {
+			ag.SetMessages(msgs)
+			bindAgentSession(ag, s)
+			return s, nil, nil
+		}
+		if errors.Is(err, core.ErrSessionInUse) {
+			// The session is held by another live writer (usually
+			// the TUI that just started this daemon). Read its
+			// history without a writer lease and continue from it
+			// in a fresh session file of our own, so the two
+			// writers never share one transcript.
+			if _, history, rerr := core.ReadSession(args.Session); rerr == nil {
+				if ns, nerr := core.NewSession(ZotHome(), args.CWD, r.Provider, r.Model, version); nerr == nil {
+					ag.SetMessages(history)
+					bindAgentSession(ag, ns)
+					return ns, nil, nil
+				}
+			}
+		}
+		// Any other error falls through to a fresh session so the
+		// daemon still starts.
+	}
 	if args.Continue {
 		if latest := core.LatestSession(ZotHome(), args.CWD); latest != "" {
 			s, msgs, err := core.OpenSession(latest)

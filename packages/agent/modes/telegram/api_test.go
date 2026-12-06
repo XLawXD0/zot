@@ -114,6 +114,8 @@ func TestAdapterRunDeletesWebhookBeforePolling(t *testing.T) {
 			return telegramResponse(`{"ok":true,"result":{"id":1,"is_bot":true,"username":"zot_test"}}`), nil
 		case "deleteWebhook":
 			return telegramResponse(`{"ok":true,"result":true}`), nil
+		case "setMyCommands":
+			return telegramResponse(`{"ok":true,"result":true}`), nil
 		case "getUpdates":
 			cancel()
 			return telegramResponse(`{"ok":true,"result":[]}`), nil
@@ -131,7 +133,7 @@ func TestAdapterRunDeletesWebhookBeforePolling(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	want := []string{"getMe", "deleteWebhook", "getUpdates"}
+	want := []string{"getMe", "deleteWebhook", "setMyCommands", "getUpdates"}
 	if strings.Join(calls, ",") != strings.Join(want, ",") {
 		t.Fatalf("API calls = %v, want %v", calls, want)
 	}
