@@ -3,30 +3,32 @@ package bot
 import "strings"
 
 const (
-	CmdMenu      Command = 4
-	CmdModel     Command = 5
-	CmdSessions  Command = 6
-	CmdNew       Command = 7
-	CmdSession   Command = 8
-	CmdClear     Command = 9
-	CmdCompact   Command = 10
-	CmdStudy     Command = 11
-	CmdReasoning Command = 12
-	CmdFast      Command = 13
-	CmdJail      Command = 14
-	CmdUnjail    Command = 15
-	CmdJump      Command = 16
-	CmdBtw       Command = 17
-	CmdSettings  Command = 18
-	CmdLogout    Command = 19
-	CmdReloadExt Command = 20
-	CmdSkills    Command = 21
-	CmdTelegram  Command = 22
-	CmdExit      Command = 23
-	CmdLogin     Command = 24
-	CmdLlama     Command = 25
-	CmdSwarm     Command = 26
-	CmdCallback  Command = 27
+	CmdMenu        Command = 4
+	CmdModel       Command = 5
+	CmdSessions    Command = 6
+	CmdNew         Command = 7
+	CmdSession     Command = 8
+	CmdClear       Command = 9
+	CmdCompact     Command = 10
+	CmdStudy       Command = 11
+	CmdReasoning   Command = 12
+	CmdFast        Command = 13
+	CmdJail        Command = 14
+	CmdUnjail      Command = 15
+	CmdJump        Command = 16
+	CmdBtw         Command = 17
+	CmdSettings    Command = 18
+	CmdLogout      Command = 19
+	CmdReloadExt   Command = 20
+	CmdSkills      Command = 21
+	CmdTelegram    Command = 22
+	CmdExit        Command = 23
+	CmdLogin       Command = 24
+	CmdLlama       Command = 25
+	CmdSwarm       Command = 26
+	CmdCallback    Command = 27
+	CmdRename      Command = 28
+	CmdAddProvider Command = 29
 )
 
 func ParseCommandArgs(text string) (Command, []string, bool) {
@@ -90,6 +92,10 @@ func ParseCommandArgs(text string) (Command, []string, bool) {
 		cmd = CmdLlama
 	case "/swarm":
 		cmd = CmdSwarm
+	case "/rename":
+		cmd = CmdRename
+	case "/addprovider":
+		cmd = CmdAddProvider
 	default:
 		return 0, nil, false
 	}

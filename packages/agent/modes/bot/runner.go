@@ -1,12 +1,15 @@
 package bot
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -14,6 +17,7 @@ import (
 
 	"github.com/patriceckhart/zot/packages/core"
 	"github.com/patriceckhart/zot/packages/provider"
+	"github.com/patriceckhart/zot/packages/provider/auth"
 )
 
 // stderr is a tiny hook so tests can redirect bot logging.
@@ -206,6 +210,10 @@ func (r *Runner) dispatchCommand(cmd Command, args []string, msg InboundMessage)
 		r.cmdModel(args, msg)
 	case CmdSessions:
 		r.cmdSessions(args, msg)
+	case CmdRename:
+		r.cmdRename(args, msg)
+	case CmdAddProvider:
+		r.cmdAddProvider(args, msg)
 	case CmdNew:
 		r.cmdNew(msg)
 	case CmdSession:
@@ -610,6 +618,8 @@ func (r *Runner) sendHelp(channelID, messageID string) {
 /menu — menu tombol
 /model [id] — lihat / ganti model
 /sessions [n] — daftar / pindah sesi
+/rename <nomor> <nama baru> — ganti nama sesi
+/addprovider <nama> <link> <key> — tambah provider baru
 /new — sesi baru
 /session — info sesi aktif
 /clear — bersihkan transkrip
@@ -823,12 +833,107 @@ func (r *Runner) callbackModel(msg InboundMessage, idx int) {
 
 
 func sessionDisplayName(path string) string {
+	if name, err := core.SessionName(path); err == nil && name != "" {
+		alias := strings.TrimPrefix(strings.TrimSuffix(filepath.Base(path), ".jsonl"), "named-")
+		if name != alias {
+			return name
+		}
+	}
+	if first := sessionFirstText(path); first != "" {
+		return first
+	}
 	return strings.TrimSuffix(filepath.Base(path), ".jsonl")
 }
 
+func sessionFirstText(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		var head struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &head) != nil || head.Type != "message" {
+			continue
+		}
+		var row struct {
+			Message struct {
+				Role    string `json:"role"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &row) != nil || row.Message.Role != "user" {
+			continue
+		}
+		text := ""
+		for _, c := range row.Message.Content {
+			if c.Text != "" {
+				text = c.Text
+				break
+			}
+		}
+		text = strings.TrimSpace(text)
+		if text == "" || strings.HasPrefix(text, "/") {
+			continue
+		}
+		if i := strings.Index(text, "\n"); i >= 0 {
+			text = strings.TrimSpace(text[:i])
+		}
+		return text
+	}
+	return ""
+}
+
 func (r *Runner) listSessions() []string {
-	zotHome, _, _, cwd := r.RuntimeConfig()
-	return core.ListSessions(zotHome, cwd)
+	if r.cfg.ZotHome == "" {
+		return nil
+	}
+	root := filepath.Join(r.cfg.ZotHome, "sessions")
+	buckets, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	type rec struct {
+		path string
+		mod  time.Time
+	}
+	var files []rec
+	for _, b := range buckets {
+		if !b.IsDir() {
+			continue
+		}
+		entries, err := os.ReadDir(filepath.Join(root, b.Name()))
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+				continue
+			}
+			info, err := e.Info()
+			if err != nil {
+				continue
+			}
+			files = append(files, rec{path: filepath.Join(root, b.Name(), e.Name()), mod: info.ModTime()})
+		}
+	}
+	sort.Slice(files, func(i, j int) bool {
+		if !files[i].mod.Equal(files[j].mod) {
+			return files[i].mod.After(files[j].mod)
+		}
+		return files[i].path > files[j].path
+	})
+	out := make([]string, 0, len(files))
+	for _, f := range files {
+		out = append(out, f.path)
+	}
+	return out
 }
 
 func (r *Runner) cmdSessions(args []string, msg InboundMessage) {
@@ -870,6 +975,156 @@ func (r *Runner) switchSessionByPath(path string) (string, error) {
 	return "pindah ke sesi " + sessionDisplayName(path), nil
 }
 
+func (r *Runner) cmdRename(args []string, msg InboundMessage) {
+	if len(args) < 2 {
+		r.reply(msg.ChannelID, msg.MessageID, "pakai: /rename <nomor> <nama baru> — nomornya dari /sessions.")
+		return
+	}
+	if !r.requireIdle(msg) {
+		return
+	}
+	n, err := strconv.Atoi(args[0])
+	if err != nil || n < 1 {
+		r.reply(msg.ChannelID, msg.MessageID, "nomor sesi tidak valid, pakai nomor dari /sessions.")
+		return
+	}
+	title := strings.TrimSpace(strings.Join(args[1:], " "))
+	if title == "" {
+		r.reply(msg.ChannelID, msg.MessageID, "nama baru tidak boleh kosong.")
+		return
+	}
+	paths := r.listSessions()
+	if n > len(paths) {
+		r.reply(msg.ChannelID, msg.MessageID, fmt.Sprintf("tidak ada sesi nomor %d.", n))
+		return
+	}
+	if err := core.RenameSession(paths[n-1], title); err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, "gagal ganti nama: "+err.Error())
+		return
+	}
+	r.reply(msg.ChannelID, msg.MessageID, "sesi "+strconv.Itoa(n)+" diganti jadi \""+title+"\".")
+}
+
+func validProviderName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+var builtinProviderNames = map[string]bool{
+	"anthropic": true, "openai": true, "kimi": true,
+	"google": true, "deepseek": true, "github-copilot": true,
+}
+
+func upsertUserProvider(zotHome, name, baseURL string) error {
+	path := filepath.Join(zotHome, "models.json")
+	var file provider.UserModelsFile
+	if data, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(data, &file); err != nil {
+			return fmt.Errorf("models.json rusak: %w", err)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if file.Providers == nil {
+		file.Providers = map[string]provider.UserProvider{}
+	}
+	file.Providers[name] = provider.UserProvider{
+		BaseURL:  baseURL,
+		API:      "openai",
+		Discover: true,
+		Models:   []provider.UserModel{},
+	}
+	data, err := json.MarshalIndent(file, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(data, '\n'), 0644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func (r *Runner) cmdAddProvider(args []string, msg InboundMessage) {
+	if len(args) != 3 {
+		r.reply(msg.ChannelID, msg.MessageID, "pakai: /addprovider <nama> <link> <key>\ncontoh: /addprovider rusher https://api.rusherai.com/v1 sk-...\nkey disimpan di auth.json — hapus pesan ini sesudahnya.")
+		return
+	}
+	if !r.requireIdle(msg) {
+		return
+	}
+	name := strings.ToLower(strings.TrimSpace(args[0]))
+	baseURL := strings.TrimSpace(args[1])
+	key := strings.TrimSpace(args[2])
+	if !validProviderName(name) {
+		r.reply(msg.ChannelID, msg.MessageID, "nama provider harus huruf kecil, angka, dan strip saja, misal: rusher.")
+		return
+	}
+	if builtinProviderNames[name] {
+		r.reply(msg.ChannelID, msg.MessageID, "nama "+name+" sudah dipakai provider bawaan — pakai nama lain.")
+		return
+	}
+	u, err := url.Parse(baseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		r.reply(msg.ChannelID, msg.MessageID, "link tidak valid — harus http(s)://..., misal https://api.rusherai.com/v1.")
+		return
+	}
+	baseURL = strings.TrimSuffix(baseURL, "/")
+	if key == "" {
+		r.reply(msg.ChannelID, msg.MessageID, "key tidak boleh kosong.")
+		return
+	}
+	if r.cfg.ZotHome == "" {
+		r.reply(msg.ChannelID, msg.MessageID, "ZotHome tidak diketahui — tambah provider dari VPS dulu.")
+		return
+	}
+	if err := auth.NewStore(filepath.Join(r.cfg.ZotHome, "auth.json")).SetEndpointCredential(name, baseURL, key); err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, "gagal simpan key: "+err.Error())
+		return
+	}
+	if err := upsertUserProvider(r.cfg.ZotHome, name, baseURL); err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, "gagal simpan provider: "+err.Error())
+		return
+	}
+	models, _ := provider.LoadUserModelsWithWarnings(filepath.Join(r.cfg.ZotHome, "models.json"))
+	provider.SetUserModels(models)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	discovered, err := provider.DiscoverCustomProvider(ctx, name, baseURL, key)
+	if err != nil {
+		r.reply(msg.ChannelID, msg.MessageID, "provider "+name+" tersimpan, tapi daftar model belum kebuka ("+err.Error()+"). Coba /model lagi sebentar lagi atau restart daemon — dan hapus pesan berisi key di atas.")
+		return
+	}
+	provider.SetManagedModelsForProvider(name, discovered)
+	listed := provider.ModelsForProvider(name)
+	if len(listed) == 0 {
+		r.reply(msg.ChannelID, msg.MessageID, "provider "+name+" tersimpan, tapi endpoint tidak mengembalikan model apa pun. Cek link/key-nya, atau tambah model manual di models.json — dan hapus pesan berisi key di atas.")
+		return
+	}
+	var sb strings.Builder
+	sb.WriteString("provider " + name + " ditambahkan, " + strconv.Itoa(len(listed)) + " model kebuka:\n")
+	const maxShow = 15
+	for i, m := range listed {
+		if i >= maxShow {
+			sb.WriteString("...dan " + strconv.Itoa(len(listed)-maxShow) + " lagi.\n")
+			break
+		}
+		sb.WriteString("- " + m.ID + "\n")
+	}
+	sb.WriteString("pakai dengan /model " + name + "/" + listed[0].ID)
+	sb.WriteString("\n\nkey sudah tersimpan di auth.json — hapus pesan berisi key di atas dari chat.")
+	r.reply(msg.ChannelID, msg.MessageID, sb.String())
+}
+
+
 func (r *Runner) sendSessionsPicker(msg InboundMessage) {
 	paths := r.listSessions()
 	if len(paths) == 0 {
@@ -890,14 +1145,14 @@ func (r *Runner) sendSessionsPicker(msg InboundMessage) {
 	if ms, ok := r.adapter.(menuSender); ok {
 		buttons := make([]MenuButton, len(shown))
 		for i, p := range shown {
-			label := truncateRunes(sessionDisplayName(p), 40)
+			label := truncateRunes(strconv.Itoa(i+1)+". "+sessionDisplayName(p), 40)
 			if p == active {
 				label += " ★"
 			}
 			buttons[i] = MenuButton{Text: label, Data: "s:" + strconv.Itoa(i+1)}
 		}
 		r.setLastSessions(msg.ChannelID, shown)
-		text := "Pilih sesi (terbaru dulu):"
+		text := "Pilih sesi (terbaru dulu):\nganti nama: /rename <nomor> <nama baru>"
 		if truncated {
 			text += "\nmenampilkan " + strconv.Itoa(maxSessions) + " dari " + strconv.Itoa(len(paths)) + "."
 		}
@@ -922,7 +1177,7 @@ func (r *Runner) sendSessionsPicker(msg InboundMessage) {
 	if truncated {
 		sb.WriteString("(menampilkan " + strconv.Itoa(maxSessions) + " dari " + strconv.Itoa(len(paths)) + ")\n")
 	}
-	sb.WriteString("pindah dengan /sessions <nomor>")
+	sb.WriteString("pindah dengan /sessions <nomor>\nganti nama: /rename <nomor> <nama baru>")
 	r.reply(msg.ChannelID, msg.MessageID, sb.String())
 }
 
