@@ -15,10 +15,9 @@ import (
 // local builds. Defaults make `zot --version` print something sensible
 // when built without ldflags.
 var (
-	// 0.0.0 is the pre-release placeholder for local / untagged
-	// builds. The first published GitHub release will be tagged
-	// v0.0.1; everything before that ships as 0.0.0 from source.
-	version = "0.0.0"
+	// 0.5.0-mod is the fork default: a modded build of upstream 0.5.0.
+	// Release builds override it with -ldflags "-X main.version=...".
+	version = "0.5.0-mod"
 	commit  = ""
 	date    = ""
 )

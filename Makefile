@@ -1,7 +1,7 @@
 # Local / untagged builds ship as 0.0.0. Release builds are driven by
 # goreleaser which overrides VERSION from the git tag.
 .DEFAULT_GOAL := build
-VERSION ?= 0.0.0
+VERSION ?= 0.5.0-mod
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
 .PHONY: build install test lint fmt clean release run docs docs-local

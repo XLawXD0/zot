@@ -281,6 +281,9 @@ func FetchChangelogAsync(version string) <-chan ChangelogInfo {
 // dump release notes at someone who just installed).
 func ShouldShowChangelog(currentVersion string, cfg Config) bool {
 	currentVersion = semverOnly(currentVersion)
+	if strings.Contains(currentVersion, "-mod") {
+		return false
+	}
 	if currentVersion == "" || currentVersion == "dev" {
 		return false
 	}

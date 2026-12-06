@@ -54,8 +54,8 @@ type updateCache struct {
 // banner renderer skips the display when Available is false, so a
 // network failure silently no-ops; we never block startup on this.
 func CheckForUpdate(ctx context.Context, zotHome, currentVersion string) UpdateInfo {
-	// Dev builds ("0.0.0") never have an update to offer. Skip.
-	if currentVersion == "" || currentVersion == "dev" || currentVersion == "0.0.0" {
+	// Dev builds ("0.0.0") and modded builds ("-mod") never have an update to offer. Skip.
+	if currentVersion == "" || currentVersion == "dev" || currentVersion == "0.0.0" || strings.Contains(currentVersion, "-mod") {
 		return UpdateInfo{}
 	}
 
