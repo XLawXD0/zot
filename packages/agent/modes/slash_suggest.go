@@ -57,7 +57,7 @@ var slashCatalog = []slashCommand{
 	{Name: "/skills", Desc: "list discovered skills (SKILL.md files)"},
 	{Name: "/swarm", Desc: "supervise background agents that share this working directory"},
 	{Name: "/reload-ext", Desc: "hot-reload all extensions (re-read manifests and respawn)"},
-	{Name: "/telegram", Desc: "connect, disconnect, or show status of the telegram bridge"},
+	{Name: "/telegram", Desc: "start, stop, or show status of the telegram bot daemon"},
 	{Name: "/tgbot", Desc: "start, stop, or show status of the telegram bot daemon"},
 	{Name: "/settings", Desc: "open settings"},
 	{Name: "/clear", Desc: "clear the chat transcript"},

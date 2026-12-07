@@ -2658,10 +2658,11 @@ type StatusBarParams struct {
 	// FailedCompactions counts terminal failures, excluding cancellation.
 	FailedCompactions int
 
-	// Telegram true when the telegram bridge is connected. Adds a
-	// small "- tg -" tag to the cwd line so the user can tell at a
-	// glance that dms are being mirrored into this session.
-	Telegram bool
+	// TelegramDaemonPID is the pid of the background telegram bot
+	// daemon, or 0 when it is not running. Adds a small
+	// "telegram bot (pid N)" tag to the cwd line so the user can
+	// tell at a glance that the bot is live.
+	TelegramDaemonPID int
 
 	// Execution names where model and tool work happens when it is not
 	// this process, for example "attached: host.sock". Empty means
@@ -2803,8 +2804,8 @@ func StatusBar(p StatusBarParams) []string {
 	if p.Locked {
 		tags += "jailed "
 	}
-	if p.Telegram {
-		tags += "telegram connected "
+	if p.TelegramDaemonPID > 0 {
+		tags += fmt.Sprintf("telegram bot (pid %d) ", p.TelegramDaemonPID)
 	}
 	if p.Execution != "" {
 		tags += p.Execution + " "

@@ -20,10 +20,9 @@ type tgbotStartResult struct {
 }
 
 // doTgbot routes /tgbot [status|start|stop]. It manages the background
-// daemon (zot telegram-bot start), not the in-process bridge that
-// /telegram connect runs — the daemon outlives the TUI, the bridge does
-// not. Keep the two apart: starting the daemon while the bridge is
-// active would put two long-poll consumers on the same bot.
+// daemon (zot telegram-bot start), the single Telegram connection —
+// /telegram connect starts this same daemon, so there is never a
+// second long-poll consumer on the bot.
 func (i *Interactive) doTgbot(args []string) {
 	action := "status"
 	if len(args) >= 1 {
@@ -116,14 +115,6 @@ func (i *Interactive) tgbotStart() {
 		i.mu.Lock()
 		i.statusOK = fmt.Sprintf("telegram: bot daemon sudah aktif (pid %d)", pid)
 		i.statusErr = ""
-		i.mu.Unlock()
-		i.invalidate()
-		return
-	}
-	if i.telegramBridge != nil && i.telegramBridge.Active() {
-		i.mu.Lock()
-		i.statusErr = "telegram: bridge TUI sedang aktif — /telegram disconnect dulu sebelum menyalakan daemon"
-		i.statusOK = ""
 		i.mu.Unlock()
 		i.invalidate()
 		return
@@ -234,13 +225,4 @@ func (i *Interactive) tgbotStart() {
 		case <-i.runCtx.Done():
 		}
 	}()
-}
-
-// tgbotStartupNote appends the "daemon active" line under the welcome
-// banner on entry, so the user sees the bot is live without typing
-// /telegram status first. Silent when the daemon is not running.
-func (i *Interactive) tgbotStartupNote() {
-	if pid, alive, _ := telegram.IsRunning(i.cfg.ZotHome); alive && pid > 0 {
-		i.appendNote("telegram", fmt.Sprintf("bot daemon aktif (pid %d) — /tgbot stop untuk mematikan", pid), "success", true)
-	}
 }

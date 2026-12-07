@@ -23,7 +23,7 @@ Yet another coding agent harness, lightweight and written (vibe-slopped) in go.
 - built-in providers for Anthropic, OpenAI/Codex/Responses, Kimi, DeepSeek, Google Gemini/Vertex, GitHub Copilot, Bedrock, Azure OpenAI, OpenRouter, Yolo-Auto, Groq, Cerebras, xAI, Together, Hugging Face, Mistral, Moonshot, Z.AI, Xiaomi, MiniMax, Fireworks, Vercel AI Gateway, OpenCode, Cloudflare AI, and Ollama/local models.
 - built-in tools (read, write, edit, bash, glob).
 - three run modes (interactive tui, print, json).
-- built-in telegram bot — upgraded in this fork with live progress, a full command menu, and in-bot provider/model/session management; see [Telegram bot (bridge)](#telegram-bot-bridge).
+- built-in telegram bot — upgraded in this fork with live progress, a full command menu, and in-bot provider/model/session management; see [Telegram bot](#telegram-bot).
 - extensions in any language via subprocess + json-rpc. None installed by default; opt in with `zot ext install` or `zot --ext`. See [docs/extensions.md](docs/extensions.md).
 - user and extension themes via JSON; see [docs/themes.md](docs/themes.md).
 - standing instructions via `AGENTS.md` files (global and per-project); see [Persistent instructions](#persistent-instructions-agentsmd).
@@ -178,7 +178,7 @@ Run `zot` and type `/login`. Pick one of two methods:
 OAuth access tokens are short-lived (Anthropic ~8h, OpenAI ~30d; Kimi, xAI, and GitHub Copilot also use refresh/exchange flows). zot refreshes or exchanges them automatically:
 
 - At every credential lookup, zot checks the stored `expiry` and, if past it (with a 60s safety margin), hits the provider's `oauth/token` endpoint with the stored `refresh_token`, persists the new `access_token`, `refresh_token`, and `expiry` back to `auth.json`, and hands the fresh token to the client.
-- The telegram bridge additionally refreshes once per turn so a bot that runs for days keeps working without manual intervention.
+- The telegram bot additionally refreshes once per turn so a bot that runs for days keeps working without manual intervention.
 - If the refresh itself fails (the `refresh_token` was revoked, or the account was logged out everywhere), the error bubbles up to the caller: the TUI shows it in the status line, the bot replies with it in your DM. Run `/login` to get a fresh token pair.
 
 All data lives under `$ZOT_HOME`:
@@ -610,7 +610,7 @@ Slash command names are case-insensitive in the TUI and messaging backends; argu
 | `/unjail` | Allow tools to touch paths outside again. |
 | `/mcp [add\|reload\|help]` | Open the MCP server manager (list, add, sign in, enable or disable, exposure, tools, reconnect, remove, each with a one-key shortcut). `add` opens the add wizard directly, `reload` reconnects all servers without restarting extensions, `help` prints text status. `reconnect`, `login`, and `logout` with a server name work in every mode. |
 | `/reload-ext` | Hot-reload all extensions (re-read manifests, respawn subprocesses, rebuild tool registry). |
-| `/telegram` | Connect, disconnect, or show status of the Telegram bridge (takes `connect` / `disconnect` / `status` as an optional argument; opens a picker without one). When connected, DMs from the paired user become prompts in the running session and the assistant's replies are mirrored back to Telegram. Alias: `/tg`. |
+| `/telegram` | Start, stop, or show status of the Telegram bot daemon (takes `connect` / `disconnect` / `status` as an optional argument; opens a picker without one). `connect` starts the background daemon with the TUI's current provider, model, working directory, and session; `disconnect` stops it. Alias: `/tg`. |
 | `/settings` | Change persistent settings, including inline images, auto-swarm, and the auto-compact threshold. Changes take effect immediately and are saved to `$ZOT_HOME/config.json`. The main settings footer shows the running zot version when there is room. |
 | `/clear` | Clear the chat transcript. |
 | `/exit` | Exit zot. |
@@ -1663,21 +1663,21 @@ Startup diagnostics stay above the conversation instead of hiding new replies.
 
 See [docs/skills.md](docs/skills.md) for exclusion rules, frontmatter fields, authoring tips, and example skills under `examples/skills/`.
 
-## Telegram bot (bridge)
+## Telegram bot
 
-zot can run as a telegram bot so you can DM it from your phone. Two ways to run it: **from inside the TUI** (the running session mirrors into Telegram) or **as a standalone background daemon** (a headless bot with its own independent agent).
+zot can run as a telegram bot so you can DM it from your phone. It runs as a standalone background daemon (a headless bot with its own independent agent); the TUI manages it with `/telegram` and `/tgbot`. There is only one Telegram connection — the daemon — so the TUI never polls Telegram itself.
 
 ### From inside the TUI
 
-Type `/telegram` in the running TUI to open a picker with **connect**, **disconnect**, and **status**. When connected:
+Type `/telegram` in the running TUI to open a picker with **connect**, **disconnect**, and **status**:
 
-- DMs from the paired user become prompts in the **same** session you're typing in, so you can continue a conversation from the terminal on your phone and back again.
-- Messages you type in the TUI are mirrored into the Telegram thread prefixed `you: ...` and the assistant's replies come back prefixed `zot: ...`, so the Telegram chat stays a complete record of both sides of the conversation.
-- Messages sent from Telegram show up as your own bubble in Telegram (no mirror) and the assistant's reply to them comes back bare (no prefix).
-- The status bar shows a `- tg -` tag while the bridge is active.
+- **connect** starts the daemon with the TUI's current provider, model, working directory, and session (same as `/tgbot start`). If the daemon is already running, it just reports the pid.
+- **disconnect** stops the daemon (same as `/tgbot stop`).
+- **status** reports whether the daemon is running and its pid.
+- The status bar shows a `telegram bot (pid N)` tag while the daemon runs.
 - `/telegram connect` / `/telegram disconnect` / `/telegram status` (or `/tg`) also work as direct commands without the picker.
 
-The in-TUI bridge refuses to start while the standalone daemon (below) is running, since two concurrent long-poll consumers of the same bot race on every update and silently drop messages.
+The daemon continues the TUI's open session (or the latest session when the TUI session file is locked, reading a snapshot of its history). Chat with it from Telegram; use `/telegram` or `/tgbot` in the TUI to stop it.
 
 ### Standalone daemon
 
@@ -1703,11 +1703,11 @@ Setup flow:
 1. Talk to [@BotFather](https://t.me/BotFather) on telegram, run `/newbot`, copy the token it gives you.
 2. Run `zot telegram-bot setup` and paste the token when prompted.
 3. Run `zot telegram-bot run` in the directory you want the agent to operate in.
-4. Open your bot on telegram, send `/start`. The first user to do this claims the bridge (stored as `allowed_user_id`); every other user is rejected.
+4. Open your bot on telegram, send `/start`. The first user to do this claims the bot (stored as `allowed_user_id`); every other user is rejected.
 
 From then on, any DM you send is forwarded to the agent as a user prompt. Attached photos or `image/*` documents are downloaded and passed to vision-capable models. In-bot telegram commands are case-insensitive: `/help`, `/status`, `/stop` (cancel the current turn). Config lives in `$ZOT_HOME/bot.json` (mode 0600).
 
-Starting either Telegram bridge removes any webhook configured for that bot before long polling begins, while preserving pending updates. Telegram does not allow webhooks and `getUpdates` polling at the same time, so do not share the bot token with another service that expects to keep a webhook active.
+Starting the Telegram bot removes any webhook configured for that bot before long polling begins, while preserving pending updates. Telegram does not allow webhooks and `getUpdates` polling at the same time, so do not share the bot token with another service that expects to keep a webhook active.
 
 Bot mode respects the usual zot flags: `--provider`, `--model`, `--cwd`, `--reasoning`, `--continue`, `--no-session`, `--no-tools`, and so on. Run `zot tg run -c --model claude-opus-4-1` to resume the latest session on Opus, for example.
 
@@ -1721,7 +1721,7 @@ Upstream's bot only understands `/start`, `/help`, `/status`, and `/stop`, and s
 - **Sessions:** `/sessions` lists all sessions across every working directory (newest first), `/session` jumps to one, `/new` starts fresh, `/clear` wipes the current transcript, `/compact` summarizes it.
 - **Agent control:** `/study` (deep-dive mode), `/reasoning` and `/fast` (thinking effort), `/jail` / `/unjail` (permission prompts), `/jump` (resume a past turn), `/btw` (side note without interrupting), `/settings`, `/skills`, `/logout`, `/cd`, `/rename`.
 - **Custom providers from the bot:** `/addprovider` walks you through adding a provider — pick a known one or paste a base URL, then paste the key when asked. The key message is intercepted before it reaches the session transcript. Re-adding a provider keeps its existing model list. `/addmodel <provider> <id...>` adds model IDs by hand. See [Custom providers](#custom-providers) for the `models.json` format and key rules.
-- **Daemon from the TUI:** `/tgbot status`, `/tgbot start`, and `/tgbot stop` manage the standalone daemon without leaving the TUI. `/tgbot start` launches it detached with the TUI's current provider, model, working directory, and session; if the TUI session file is locked, the daemon reads a snapshot of its history and continues in its own session file.
+- **Daemon from the TUI:** `/tgbot status`, `/tgbot start`, and `/tgbot stop` manage the standalone daemon without leaving the TUI, and `/telegram connect` starts it too — one connection, no separate in-TUI bridge. `/tgbot start` launches it detached with the TUI's current provider, model, working directory, and session; if the TUI session file is locked, the daemon reads a snapshot of its history and continues in its own session file. While the daemon runs, the status bar shows a `telegram bot (pid N)` tag.
 - **Remembered provider/model:** the daemon saves the last-used provider and model to `config.json`; a plain restart reuses them, and `/model` in Telegram saves them too.
 - **Low memory:** the daemon caps itself at 20 MiB (`GOMEMLIMIT=20MiB`, GC 20%) so it stays light on small servers.
 

@@ -240,3 +240,35 @@ func TestStatusBarNoYoloTagPrecedesCWD(t *testing.T) {
 		t.Fatalf("cwd line should include no-yolo tag before cwd, got %q", plain)
 	}
 }
+
+// TestStatusBarTelegramDaemonTag verifies the daemon pid tag is shown
+// on the cwd line while the telegram bot daemon runs, and that no
+// telegram tag appears when the daemon is not running.
+func TestStatusBarTelegramDaemonTag(t *testing.T) {
+	lines := StatusBar(StatusBarParams{
+		Theme:             Dark,
+		Provider:          "openai",
+		Model:             "gpt-5.5",
+		CWD:               "/tmp/x",
+		TelegramDaemonPID: 235106,
+		Cols:              200,
+	})
+	if len(lines) != 2 {
+		t.Fatalf("want 2 lines, got %d: %q", len(lines), lines)
+	}
+	plain := stripANSI(lines[1])
+	if !strings.Contains(plain, "telegram bot (pid 235106) - /tmp/x") {
+		t.Fatalf("cwd line should include daemon pid tag before cwd, got %q", plain)
+	}
+
+	stopped := StatusBar(StatusBarParams{
+		Theme:    Dark,
+		Provider: "openai",
+		Model:    "gpt-5.5",
+		CWD:      "/tmp/x",
+		Cols:     200,
+	})
+	if strings.Contains(stripANSI(stopped[1]), "telegram") {
+		t.Fatalf("cwd line should have no telegram tag when daemon is stopped, got %q", stopped[1])
+	}
+}

@@ -605,7 +605,6 @@ type Interactive struct {
 	telegramDialog    *telegramDialog
 	settingsDialog    *settingsDialog
 	quickModelAssign  int
-	telegramBridge    *telegram.Bridge
 	sessionOpsDialog  *sessionOpsDialog
 	sessionTreeDialog *sessionTreeDialog
 	timeline          *timelineView
@@ -858,11 +857,6 @@ func (i *Interactive) Run(ctx context.Context) error {
 		return err
 	}
 	defer restore()
-	defer func() {
-		if i.telegramBridge != nil {
-			i.telegramBridge.Stop()
-		}
-	}()
 
 	// Always leave scrolling and selection to the terminal, including when
 	// an older configuration still enables click-to-position.
@@ -949,11 +943,6 @@ func (i *Interactive) Run(ctx context.Context) error {
 		i.statusErr = "not logged in. pick a login method below or press esc to dismiss."
 		i.dialog.Open(i.cfg.ZotHome)
 	}
-
-	// If the Telegram bot daemon is already running, say so under the
-	// welcome banner so the user sees it on entry without typing
-	// /telegram status first.
-	i.tgbotStartupNote()
 
 	// Input goroutine. Buffered generously so a drag-drop that the
 	// terminal delivers as a burst of single-character key events
@@ -1681,7 +1670,7 @@ func (i *Interactive) redraw() {
 		Compactions:         i.compactionsSinceInput,
 		CompactionFallbacks: i.compactionFallbacksSinceInput,
 		FailedCompactions:   i.failedCompactionsSinceInput,
-		Telegram:            i.telegramBridge != nil && i.telegramBridge.Active(),
+		TelegramDaemonPID:   i.telegramDaemonPID(),
 		Execution:           i.executionTag(),
 		Cols:                cols,
 	})
@@ -3130,14 +3119,6 @@ func (i *Interactive) handleKey(ctx context.Context, k tui.Key) (done bool) {
 			i.mu.Unlock()
 			return false
 		}
-		// Mirror the user's typed prompt into the paired Telegram
-		// chat (when the bridge is active) so the Telegram thread
-		// stays a complete record of the session, not just the half
-		// that originated on the phone. On a goroutine so the
-		// network write doesn't delay the local turn.
-		if i.telegramBridge != nil && i.telegramBridge.Active() {
-			go i.telegramBridge.OnUserTyped(text)
-		}
 		// Queue text at the next safe boundary, images after the active turn.
 		i.mu.Lock()
 		busy := i.busy
@@ -3576,10 +3557,9 @@ func (i *Interactive) SubmitSlash(text string) {
 
 // SubmitOrQueue runs text immediately if the agent is idle, or
 // appends it to the pending queue if a turn is already in flight.
-// Used by the telegram bridge (and by the editor submit path) so
-// both input sources share the same "queue behind an active turn"
-// semantics. Image prompts retain their bytes in the follow-up queue,
-// including local runs.
+// Used by the editor submit path so input sources share the same
+// "queue behind an active turn" semantics. Image prompts retain
+// their bytes in the follow-up queue, including local runs.
 func (i *Interactive) SubmitOrQueue(text string, images []provider.ImageBlock) {
 	if i.rejectAttachedImagePrompt(images) {
 		return
@@ -3605,8 +3585,7 @@ func (i *Interactive) SubmitOrQueue(text string, images []provider.ImageBlock) {
 	i.startTurnWithImages(i.runCtx, text, images)
 }
 
-// CancelTurn aborts the active turn if one is running. Used by the
-// telegram bridge when the paired user sends /stop.
+// CancelTurn aborts the active turn if one is running.
 // ChangelogVersion returns the version string of the changelog
 // currently shown (or last shown). Used by the dismiss callback
 // to store the correct version for dev builds.
@@ -6070,7 +6049,6 @@ func (i *Interactive) swapModel(prov, model string, builder func(string, string)
 	// cross-provider path still works on a vanilla setup.
 	i.applyAutoSwarmTool(i.autoSwarmEnabled())
 	i.applyOpenRouterServerTools(i.openRouterServerToolsEnabled())
-	i.applyTelegramTools(i.telegramBridge != nil && i.telegramBridge.Active())
 	if i.cfg.PersistModel != nil {
 		i.cfg.PersistModel(p, md)
 	}
@@ -6127,7 +6105,6 @@ func (i *Interactive) handleAuthEvent(ev auth.Event) {
 		i.mu.Unlock()
 		i.applyAutoSwarmTool(i.autoSwarmEnabled())
 		i.applyOpenRouterServerTools(i.openRouterServerToolsEnabled())
-		i.applyTelegramTools(i.telegramBridge != nil && i.telegramBridge.Active())
 		i.dialog.ShowResult(true, "")
 	}
 }
@@ -7120,7 +7097,7 @@ func (i *Interactive) openTelegramDialog() {
 }
 
 // telegramMenuItems builds the dialog entries for the current
-// bridge state. Returns empty when no bot.json exists so the
+// daemon state. Returns empty when no bot.json exists so the
 // caller can show a helpful status line instead of an empty menu.
 func (i *Interactive) telegramMenuItems() []telegramItem {
 	cfg, err := telegram.LoadConfig(i.cfg.ZotHome)
@@ -7128,22 +7105,20 @@ func (i *Interactive) telegramMenuItems() []telegramItem {
 		return nil
 	}
 	var items []telegramItem
-	if i.telegramBridge != nil && i.telegramBridge.Active() {
-		items = append(items, telegramItem{label: "disconnect", action: "disconnect", hint: "stop mirroring"})
-		st := i.telegramBridge.State()
+	if pid, alive, _ := telegram.IsRunning(i.cfg.ZotHome); alive && pid > 0 {
+		items = append(items, telegramItem{label: "disconnect", action: "disconnect", hint: fmt.Sprintf("stop the daemon (pid %d)", pid)})
 		hint := "active"
-		if st.Username != "" {
-			hint += " as @" + st.Username
+		if cfg.BotUsername != "" {
+			hint += " as @" + cfg.BotUsername
 		}
 		items = append(items, telegramItem{label: "status", action: "status", hint: hint})
 	} else {
-		label := "connect"
-		hint := "start mirroring dms into this session"
+		hint := "start the telegram bot daemon"
 		if cfg.AllowedUserID == 0 {
-			hint = "awaiting pairing (send /start to the bot once connected)"
+			hint = "start the daemon (awaiting pairing — send /start to the bot once connected)"
 		}
-		items = append(items, telegramItem{label: label, action: "connect", hint: hint})
-		items = append(items, telegramItem{label: "status", action: "status", hint: "disconnected"})
+		items = append(items, telegramItem{label: "connect", action: "connect", hint: hint})
+		items = append(items, telegramItem{label: "status", action: "status", hint: "daemon tidak jalan"})
 	}
 	return items
 }
@@ -7166,118 +7141,28 @@ func (i *Interactive) doTelegram(action string) {
 	}
 }
 
-// telegramConnect starts the bridge. Refuses if it's already
-// running or if the on-disk bot.json is missing a token.
+// telegramConnect starts the background daemon — the single Telegram
+// connection. There is no in-TUI bridge anymore: /telegram connect is
+// just another way to run /tgbot start, with the TUI's current
+// provider, model, working directory, and session.
 func (i *Interactive) telegramConnect() {
-	if i.telegramBridge != nil && i.telegramBridge.Active() {
-		i.mu.Lock()
-		i.statusOK = "telegram already connected"
-		i.statusErr = ""
-		i.mu.Unlock()
-		i.invalidate()
-		return
-	}
-	cfg, err := telegram.LoadConfig(i.cfg.ZotHome)
-	if err != nil {
-		i.mu.Lock()
-		i.statusErr = "telegram: " + err.Error()
-		i.mu.Unlock()
-		i.invalidate()
-		return
-	}
-	if cfg.BotToken == "" {
-		i.mu.Lock()
-		i.statusErr = "telegram: no bot token configured. run `zot telegram-bot setup` first."
-		i.mu.Unlock()
-		i.invalidate()
-		return
-	}
-	// Refuse to start when a background daemon is already polling
-	// the same bot. Two concurrent long-poll consumers race each
-	// update and one always loses, so DMs get half-delivered. The
-	// user can `zot telegram-bot stop` first, then /telegram connect.
+	i.tgbotStart()
+}
+
+// telegramDaemonPID returns the pid of the background telegram bot
+// daemon, or 0 when it is not running. Used by the status bar so the
+// daemon is shown in one place only.
+func (i *Interactive) telegramDaemonPID() int {
 	if pid, alive, _ := telegram.IsRunning(i.cfg.ZotHome); alive && pid > 0 {
-		i.mu.Lock()
-		i.statusErr = fmt.Sprintf("telegram: bot daemon already running (pid %d). stop it with /tgbot stop first.", pid)
-		i.mu.Unlock()
-		i.invalidate()
-		return
+		return pid
 	}
-	i.telegramBridge = &telegram.Bridge{
-		Client: telegram.NewClient(cfg.BotToken),
-		Config: cfg,
-		Save: func(next telegram.Config) error {
-			return telegram.SaveConfig(i.cfg.ZotHome, next)
-		},
-		Host: &telegramHost{iv: i},
-	}
-	if err := i.telegramBridge.Start(i.runCtx); err != nil {
-		i.telegramBridge = nil
-		i.mu.Lock()
-		i.statusErr = "telegram connect failed: " + err.Error()
-		i.mu.Unlock()
-		i.invalidate()
-		return
-	}
-	i.applyTelegramTools(true)
-	state := i.telegramBridge.State()
-	label := "telegram connected"
-	if state.Username != "" {
-		label += " as @" + state.Username
-	}
-	if state.PairedID == 0 {
-		label += " — send /start to the bot from your phone to claim it"
-	}
-	i.mu.Lock()
-	i.statusOK = label
-	i.statusErr = ""
-	i.mu.Unlock()
-	i.invalidate()
+	return 0
 }
 
-// telegramDisconnect stops the bridge. No-op when already stopped.
+// telegramDisconnect stops the background daemon. No-op when it is
+// not running — tgbotStop reports that case itself.
 func (i *Interactive) telegramDisconnect() {
-	if i.telegramBridge == nil || !i.telegramBridge.Active() {
-		i.mu.Lock()
-		i.statusOK = "telegram already disconnected"
-		i.statusErr = ""
-		i.mu.Unlock()
-		i.invalidate()
-		return
-	}
-	i.telegramBridge.Stop()
-	i.applyTelegramTools(false)
-	i.mu.Lock()
-	i.statusOK = "telegram disconnected"
-	i.statusErr = ""
-	i.mu.Unlock()
-	i.invalidate()
-}
-
-// telegramSenderAdapter wraps the bridge so the tools package can
-// drive it without importing telegram directly. The Active() check
-// is forwarded to the bridge so the tool can fail clearly with a
-// model-readable error when the user disconnected mid-turn.
-type telegramSenderAdapter struct {
-	bridge *telegram.Bridge
-}
-
-func (a telegramSenderAdapter) SendImage(ctx context.Context, path, caption string) error {
-	if a.bridge == nil {
-		return fmt.Errorf("telegram bridge is not connected")
-	}
-	return a.bridge.SendImage(ctx, path, caption)
-}
-
-func (a telegramSenderAdapter) SendDocument(ctx context.Context, path, caption string) error {
-	if a.bridge == nil {
-		return fmt.Errorf("telegram bridge is not connected")
-	}
-	return a.bridge.SendDocument(ctx, path, caption)
-}
-
-func (a telegramSenderAdapter) Active() bool {
-	return a.bridge != nil && a.bridge.Active()
+	i.tgbotStop()
 }
 
 // swarmWatchEntry is one tracked auto-swarm sub-agent. It records the
@@ -7455,9 +7340,8 @@ func (i *Interactive) applyAutoSwarmSystemPrompt(active bool) {
 
 // applyAutoSwarmTool registers (active=true) or removes (active=false)
 // the swarm_spawn tool on the running agent so the model only sees it
-// when /settings -> auto-swarm is enabled. Mirrors applyTelegramTools'
-// snapshot+mutate pattern so extension tools and /reload-ext additions
-// survive a toggle.
+// when /settings -> auto-swarm is enabled. Uses the snapshot+mutate
+// pattern so extension tools and /reload-ext additions survive a toggle.
 func (i *Interactive) autoSwarmEnabled() bool {
 	return i.cfg.AutoSwarmEnabled != nil && *i.cfg.AutoSwarmEnabled
 }
@@ -7513,60 +7397,18 @@ func (i *Interactive) applyAutoSwarmTool(active bool) {
 	})
 }
 
-// applyTelegramTools registers (active=true) or removes (active=false)
-// the telegram_send_image and telegram_send_file tools on the running
-// agent so the model only sees them while the bridge is connected.
-// Snapshots and mutates the live tool registry so any extension or
-// /reload-ext additions made while Telegram is connected survive a
-// later /telegram disconnect (we only add or strip the two telegram
-// entries, never the rest).
-func (i *Interactive) applyTelegramTools(active bool) {
-	if i.agent == nil {
-		return
-	}
-	i.agent.UpdateTools(func(next core.Registry) core.Registry {
-		delete(next, "telegram_send_image")
-		delete(next, "telegram_send_file")
-		if active {
-			sender := telegramSenderAdapter{bridge: i.telegramBridge}
-			next["telegram_send_image"] = &tools.TelegramSendImageTool{
-				CWD: i.cfg.CWD, Sandbox: i.cfg.Sandbox, Sender: sender,
-			}
-			next["telegram_send_file"] = &tools.TelegramSendFileTool{
-				CWD: i.cfg.CWD, Sandbox: i.cfg.Sandbox, Sender: sender,
-			}
-		}
-		return next
-	})
-}
-
-// telegramStatus writes a one-liner describing the bridge state.
-// Reports on both the in-tui bridge and the background daemon so
-// the user isn't confused when the daemon owns the poll loop.
+// telegramStatus writes a one-liner describing the daemon state —
+// the only Telegram connection there is now.
 func (i *Interactive) telegramStatus() {
 	var msg string
-	if i.telegramBridge != nil && i.telegramBridge.Active() {
-		s := i.telegramBridge.State()
-		msg = "telegram: connected (tui bridge)"
-		if s.Username != "" {
-			msg += " as @" + s.Username
-		}
-		if s.PairedID != 0 {
-			msg += fmt.Sprintf(" - paired with user %d", s.PairedID)
-		} else {
-			msg += " - awaiting pairing"
-		}
-	} else if pid, alive, _ := telegram.IsRunning(i.cfg.ZotHome); alive && pid > 0 {
-		msg = fmt.Sprintf("telegram: background daemon running (pid %d) - /telegram connect won't work until you stop it", pid)
+	if pid, alive, _ := telegram.IsRunning(i.cfg.ZotHome); alive && pid > 0 {
+		msg = fmt.Sprintf("telegram: bot daemon aktif (pid %d) — /tgbot stop untuk mematikan", pid)
 	} else {
 		cfg, _ := telegram.LoadConfig(i.cfg.ZotHome)
 		if cfg.BotToken == "" {
 			msg = "telegram: not configured. run `zot telegram-bot setup` first."
 		} else {
-			msg = "telegram: disconnected"
-			if cfg.BotUsername != "" {
-				msg += " (@" + cfg.BotUsername + " ready to connect)"
-			}
+			msg = "telegram: daemon tidak jalan — /telegram connect untuk menyalakan"
 		}
 	}
 	i.mu.Lock()
@@ -7574,59 +7416,6 @@ func (i *Interactive) telegramStatus() {
 	i.statusErr = ""
 	i.mu.Unlock()
 	i.invalidate()
-}
-
-// telegramHost adapts *Interactive to telegram.Host so the bridge
-// can call back into the TUI without importing modes directly.
-type telegramHost struct{ iv *Interactive }
-
-func (h *telegramHost) SubmitOrQueue(prompt string, images []provider.ImageBlock) {
-	h.iv.SubmitOrQueue(prompt, images)
-}
-
-func (h *telegramHost) CancelTurn() { h.iv.CancelTurn() }
-
-func (h *telegramHost) Status() string {
-	h.iv.mu.Lock()
-	providerName := h.iv.cfg.Provider
-	model := h.iv.cfg.Model
-	cwd := h.iv.cfg.CWD
-	usage := h.iv.cumUsage
-	subscription := h.iv.cfg.AuthMethod == "oauth"
-	ctxUsed := h.iv.lastCtxInput
-	busy := h.iv.busy
-	queued := len(h.iv.queued)
-	h.iv.mu.Unlock()
-
-	ctxMax := 0
-	if m, err := provider.FindModel(providerName, model); err == nil {
-		ctxMax = m.ContextWindow
-	}
-	return telegram.FormatStatus(telegram.StatusSnapshot{
-		Provider:     providerName,
-		Model:        model,
-		CWD:          cwd,
-		Usage:        usage,
-		Subscription: subscription,
-		ContextUsed:  ctxUsed,
-		ContextMax:   ctxMax,
-		Busy:         busy,
-		Queued:       queued,
-	})
-}
-
-func (h *telegramHost) Notify(level, message string) {
-	h.iv.mu.Lock()
-	switch level {
-	case "error", "warn":
-		h.iv.statusErr = message
-		h.iv.statusOK = ""
-	default:
-		h.iv.statusOK = message
-		h.iv.statusErr = ""
-	}
-	h.iv.mu.Unlock()
-	h.iv.invalidate()
 }
 
 // openSessionOpsDialog shows the picker for `/session` with no arg.
@@ -8113,8 +7902,8 @@ func (i *Interactive) toolGateOpenLocked(id string) bool {
 }
 
 // assistantMessageSideEffects runs the non-visual hooks attached to
-// EvAssistantMessage: the host-provided OnAssistant callback and the
-// telegram-bridge mirror. Called with i.mu held.
+// EvAssistantMessage: the host-provided OnAssistant callback.
+// Called with i.mu held.
 //
 // Factored out of handleEvent because the streaming pacer may defer
 // visual reset until after the last buffered rune has painted, but
@@ -8124,20 +7913,6 @@ func (i *Interactive) toolGateOpenLocked(id string) bool {
 func (i *Interactive) assistantMessageSideEffects(m provider.Message) {
 	if i.cfg.OnAssistant != nil {
 		i.cfg.OnAssistant(m)
-	}
-	if i.telegramBridge != nil && i.telegramBridge.Active() {
-		var sb strings.Builder
-		for _, c := range m.Content {
-			if tb, ok := c.(provider.TextBlock); ok {
-				if sb.Len() > 0 {
-					sb.WriteString("\n")
-				}
-				sb.WriteString(tb.Text)
-			}
-		}
-		if text := sb.String(); strings.TrimSpace(text) != "" {
-			go i.telegramBridge.OnAssistantText(text)
-		}
 	}
 }
 
