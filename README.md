@@ -13,6 +13,8 @@
   <a href="https://www.zot.sh">zot.sh</a>
 </p>
 
+> **Fork note:** this is a fork of [patriceckhart/zot](https://github.com/patriceckhart/zot) with a much more capable Telegram bot: live per-tool-call progress, a full in-bot command menu (`/menu`), model/session switching from Telegram, custom-provider setup from the bot itself, and daemon control from the TUI (`/tgbot`). Update checks, changelogs, and `zot update` all point at this fork's releases, not upstream's. Everything else works as upstream.
+
 ## What is it?
 
 Yet another coding agent harness, lightweight and written (vibe-slopped) in go.
@@ -21,7 +23,7 @@ Yet another coding agent harness, lightweight and written (vibe-slopped) in go.
 - built-in providers for Anthropic, OpenAI/Codex/Responses, Kimi, DeepSeek, Google Gemini/Vertex, GitHub Copilot, Bedrock, Azure OpenAI, OpenRouter, Yolo-Auto, Groq, Cerebras, xAI, Together, Hugging Face, Mistral, Moonshot, Z.AI, Xiaomi, MiniMax, Fireworks, Vercel AI Gateway, OpenCode, Cloudflare AI, and Ollama/local models.
 - built-in tools (read, write, edit, bash, glob).
 - three run modes (interactive tui, print, json).
-- built-in telegram bot.
+- built-in telegram bot — upgraded in this fork with live progress, a full command menu, and in-bot provider/model/session management; see [Telegram bot (bridge)](#telegram-bot-bridge).
 - extensions in any language via subprocess + json-rpc. None installed by default; opt in with `zot ext install` or `zot --ext`. See [docs/extensions.md](docs/extensions.md).
 - user and extension themes via JSON; see [docs/themes.md](docs/themes.md).
 - standing instructions via `AGENTS.md` files (global and per-project); see [Persistent instructions](#persistent-instructions-agentsmd).
@@ -34,19 +36,21 @@ Yet another coding agent harness, lightweight and written (vibe-slopped) in go.
 ### One-liner (macOS, Linux)
 
 ```bash
-curl -fsSL https://www.zot.sh/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/XLawXD0/zot/main/install.sh | bash
 ```
 
-Detects your OS and architecture, downloads the latest release from GitHub, verifies the SHA-256 against the release's `checksums.txt`, extracts the binary, and drops it in `/usr/local/bin`, `~/.local/bin`, or `~/bin`, whichever is writable first. Pass a version or prefix to pin:
+Detects your OS and architecture, downloads the latest release from this fork, verifies the SHA-256 against the release's `checksums.txt`, extracts the binary, and drops it in `/usr/local/bin`, `~/.local/bin`, or `~/bin`, whichever is writable first. Pass a version or prefix to pin:
 
 ```bash
-curl -fsSL https://www.zot.sh/install.sh | bash -s -- v0.0.1 ~/bin
+curl -fsSL https://raw.githubusercontent.com/XLawXD0/zot/main/install.sh | bash -s -- v0.0.1 ~/bin
 ```
+
+> **First release pending:** the one-liner downloads from this fork's [releases page](https://github.com/XLawXD0/zot/releases). Until the first release is cut, install from source below — the one-liner starts working as soon as the first release exists.
 
 ### One-liner (Windows, PowerShell)
 
 ```powershell
-iwr -useb https://www.zot.sh/install.ps1 | iex
+iwr -useb https://raw.githubusercontent.com/XLawXD0/zot/main/install.ps1 | iex
 ```
 
 Drops `zot.exe` into `$HOME\bin` and adds it to the user PATH if missing. Open a fresh terminal afterwards.
@@ -54,23 +58,38 @@ Drops `zot.exe` into `$HOME\bin` and adds it to the user PATH if missing. Open a
 ### go install
 
 ```bash
-go install github.com/patriceckhart/zot/cmd/zot@latest
+go install github.com/XLawXD0/zot/cmd/zot@latest
 ```
 
-The installed binary reports the tagged module version and supports `zot update`.
+Installs the latest tagged release of the fork. For the newest (unreleased) code, install from source instead. To update, see [Updating](#updating).
 
 ### From source
 
 ```bash
-git clone https://github.com/patriceckhart/zot
+git clone https://github.com/XLawXD0/zot
 cd zot
-make build        # produces ./bin/zot
+go build -o ~/.local/bin/zot ./cmd/zot   # fastest; produces a 0.5.0-mod build
+make build        # also fetches docs first; produces ./bin/zot
 make install      # into $GOPATH/bin
 ```
 
+Make sure `~/.local/bin` (or `$GOPATH/bin`) is on your `$PATH`. Source builds report version `0.5.0-mod` and never show the update banner — see [Updating](#updating).
+
 ### Prebuilt binaries
 
-Every release on the [releases page](https://github.com/patriceckhart/zot/releases) ships archives for Linux, macOS, and Windows on amd64 and arm64 (except windows/arm64), plus a `checksums.txt` file. Download, verify, `chmod +x`, and drop on your `$PATH`.
+Every release on this fork's [releases page](https://github.com/XLawXD0/zot/releases) ships archives for Linux, macOS, and Windows on amd64 and arm64 (except windows/arm64), plus a `checksums.txt` file. Download, verify, `chmod +x`, and drop on your `$PATH`.
+
+### Updating
+
+zot tells you when a new version of this fork is out, and updating takes one command:
+
+- **How you find out:** release installs check this fork's releases on startup (at most once every 12 hours) and show a yellow `update available` banner at the top of the TUI, with the new version, a `run: zot update` hint, and a link to the release notes. The first launch after an upgrade also shows the release notes for every version since the last one you saw. Source builds (`0.5.0-mod`) never show the banner — they are dev builds, not releases.
+- **Check without installing:** `zot update --check` prints the newest release and whether you are behind.
+- **Update a release install:** `zot update` downloads the matching archive for your OS/arch from this fork, verifies its SHA-256 against `checksums.txt`, and swaps the binary in place. Or just re-run the one-liner above.
+- **Update a source build:** `git pull` and rebuild (`go build -o ~/.local/bin/zot ./cmd/zot`). `zot update` does not apply here — a `0.5.0-mod` build compares newer than any `0.0.x` release tag, so it reports "already up to date".
+- **Watch releases on GitHub:** use **Watch → Custom → Releases** on the [repo page](https://github.com/XLawXD0/zot) to get notified of every new release.
+
+> **Do not update from upstream.** The upstream installer (`zot.sh`) and upstream releases are plain zot without this fork's Telegram work — installing them replaces the fork build and you lose the Telegram commands, the progress display, and `/tgbot`. Always update from this fork.
 
 ## Authenticate
 
@@ -1691,6 +1710,20 @@ From then on, any DM you send is forwarded to the agent as a user prompt. Attach
 Starting either Telegram bridge removes any webhook configured for that bot before long polling begins, while preserving pending updates. Telegram does not allow webhooks and `getUpdates` polling at the same time, so do not share the bot token with another service that expects to keep a webhook active.
 
 Bot mode respects the usual zot flags: `--provider`, `--model`, `--cwd`, `--reasoning`, `--continue`, `--no-session`, `--no-tools`, and so on. Run `zot tg run -c --model claude-opus-4-1` to resume the latest session on Opus, for example.
+
+### What this fork adds
+
+Upstream's bot only understands `/start`, `/help`, `/status`, and `/stop`, and stays silent until the whole turn is done. This fork turns it into a full client:
+
+- **Live progress:** every tool call edits a single status message (tool name, arguments, and result), so you watch the agent work instead of staring at silence until the final answer.
+- **Command menu:** `/menu` shows every command as tappable buttons, and the bot registers them with Telegram automatically (`SetMyCommands`).
+- **Model switching:** `/model` opens a paginated picker of every configured provider and model; switching takes effect immediately, no restart. A dead model never kills the daemon — if the current model stops responding, pick another one with `/model`.
+- **Sessions:** `/sessions` lists all sessions across every working directory (newest first), `/session` jumps to one, `/new` starts fresh, `/clear` wipes the current transcript, `/compact` summarizes it.
+- **Agent control:** `/study` (deep-dive mode), `/reasoning` and `/fast` (thinking effort), `/jail` / `/unjail` (permission prompts), `/jump` (resume a past turn), `/btw` (side note without interrupting), `/settings`, `/skills`, `/logout`, `/cd`, `/rename`.
+- **Custom providers from the bot:** `/addprovider` walks you through adding a provider — pick a known one or paste a base URL, then paste the key when asked. The key message is intercepted before it reaches the session transcript. Re-adding a provider keeps its existing model list. `/addmodel <provider> <id...>` adds model IDs by hand. See [Custom providers](#custom-providers) for the `models.json` format and key rules.
+- **Daemon from the TUI:** `/tgbot status`, `/tgbot start`, and `/tgbot stop` manage the standalone daemon without leaving the TUI. `/tgbot start` launches it detached with the TUI's current provider, model, working directory, and session; if the TUI session file is locked, the daemon reads a snapshot of its history and continues in its own session file.
+- **Remembered provider/model:** the daemon saves the last-used provider and model to `config.json`; a plain restart reuses them, and `/model` in Telegram saves them too.
+- **Low memory:** the daemon caps itself at 20 MiB (`GOMEMLIMIT=20MiB`, GC 20%) so it stays light on small servers.
 
 ### Architecture: protocol-agnostic bot core
 

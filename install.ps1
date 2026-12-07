@@ -1,12 +1,12 @@
 # zot installer for Windows (PowerShell).
 #
 # Usage (in PowerShell):
-#   iwr -useb https://raw.githubusercontent.com/patriceckhart/zot/main/install.ps1 | iex
+#   iwr -useb https://raw.githubusercontent.com/XLawXD0/zot/main/install.ps1 | iex
 #
 # Or with arguments:
 #   $env:ZOT_VERSION = "v0.0.1"
 #   $env:ZOT_PREFIX  = "$HOME\bin"
-#   iwr -useb https://raw.githubusercontent.com/patriceckhart/zot/main/install.ps1 | iex
+#   iwr -useb https://raw.githubusercontent.com/XLawXD0/zot/main/install.ps1 | iex
 #
 # Detects architecture, downloads the matching .zip from the GitHub
 # release, verifies the sha256 against checksums.txt, extracts zot.exe,
@@ -27,7 +27,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$owner  = "patriceckhart"
+$owner  = "XLawXD0"
 $repo   = "zot"
 $binary = "zot"
 

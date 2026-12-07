@@ -36,7 +36,7 @@ func semverOnly(v string) string {
 	return v
 }
 
-const changelogReleasesAPI = "https://api.github.com/repos/patriceckhart/zot/releases"
+const changelogReleasesAPI = "https://api.github.com/repos/XLawXD0/zot/releases"
 
 func FetchChangelog(ctx context.Context, version string) (ChangelogInfo, error) {
 	return fetchChangelog(ctx, version, changelogReleasesAPI)

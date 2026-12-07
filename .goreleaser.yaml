@@ -77,7 +77,7 @@ changelog:
 
 release:
   github:
-    owner: patriceckhart
+    owner: XLawXD0
     name: zot
   draft: false
   prerelease: auto
@@ -89,7 +89,7 @@ release:
     one-liner install:
 
     ```bash
-    curl -fsSL https://raw.githubusercontent.com/patriceckhart/zot/main/install.sh | bash
+    curl -fsSL https://raw.githubusercontent.com/XLawXD0/zot/main/install.sh | bash
     ```
 
     or download a binary below, `chmod +x`, and drop it on your `$PATH`.
