@@ -1,0 +1,310 @@
+package modes
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/patriceckhart/zot/packages/core"
+	"github.com/patriceckhart/zot/packages/provider"
+	"github.com/patriceckhart/zot/packages/tui"
+)
+
+// TestParallelTabStripRender checks the tab strip: one segment per
+// tab with number, name, and status icon; nil while there is only
+// one tab; hard truncation to the terminal width.
+func TestParallelTabStripRender(t *testing.T) {
+	th := tui.Dark
+	tabs := &parallelTabs{}
+	ag := core.NewAgent(nil, "test", "", nil)
+	tabs.addTabLocked(&parallelTab{name: "fix-login", path: "/s/1", agent: ag, status: tabWorking, startedAt: time.Now()})
+	tabs.addTabLocked(&parallelTab{name: "terjemahan", path: "/s/2", agent: ag, status: tabIdle})
+	tabs.addTabLocked(&parallelTab{name: "riset", path: "/s/3", agent: ag, status: tabDone, summary: "ringkasan"})
+	tabs.active = 0
+
+	lines := tabs.renderStripLocked(th, 120)
+	if len(lines) != 2 {
+		t.Fatalf("want 2 strip lines, got %d: %q", len(lines), lines)
+	}
+	plain := stripPlain(lines[0])
+	for _, want := range []string{"[1] fix-login", "[2] terjemahan ○", "[3] riset ✓"} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("strip %q should contain %q", plain, want)
+		}
+	}
+	// Working tab shows one of the braille spinner frames.
+	braille := "⠋⠙⠚⠞⠖⠦⠴⠲⠳⠓"
+	found := false
+	for _, r := range plain {
+		if strings.ContainsRune(braille, r) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("working tab should show a spinner frame, strip is %q", plain)
+	}
+
+	// Narrow terminal truncates instead of wrapping.
+	narrow := tabs.renderStripLocked(th, 12)
+	if len(narrow) != 2 {
+		t.Fatalf("narrow strip: want 2 lines, got %d", len(narrow))
+	}
+	if w := len([]rune(stripPlain(narrow[0]))); w > 12 {
+		t.Errorf("narrow strip wider than cols: %d runes in %q", w, narrow[0])
+	}
+
+	// A single tab renders nothing — the classic banner-only look.
+	single := newParallelTabs(ag, "/s/1", "satu")
+	if got := single.renderStripLocked(th, 120); got != nil {
+		t.Errorf("single tab should render no strip, got %q", got)
+	}
+}
+
+// TestParallelTabStatusTransitions checks the working counter (and
+// its atomic mirror for the render ticker) stays in sync through
+// working -> done / error / idle transitions.
+func TestParallelTabStatusTransitions(t *testing.T) {
+	tabs := &parallelTabs{}
+	ag := core.NewAgent(nil, "test", "", nil)
+	a := &parallelTab{name: "a", agent: ag}
+	b := &parallelTab{name: "b", agent: ag}
+	tabs.addTabLocked(a)
+	tabs.addTabLocked(b)
+
+	check := func(want int) {
+		t.Helper()
+		if got := tabs.workingCountLocked(); got != want {
+			t.Fatalf("workingCount = %d, want %d", got, want)
+		}
+		if got := tabs.anyWorking(); got != (want > 0) {
+			t.Fatalf("anyWorking = %v, want %v", got, want > 0)
+		}
+	}
+	check(0)
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tabs.markWorkingLocked(a, cancel)
+	check(1)
+	// Marking working twice must not double-count.
+	tabs.markWorkingLocked(a, cancel)
+	check(1)
+	tabs.markWorkingLocked(b, cancel)
+	check(2)
+	tabs.markDoneLocked(a, "selesai")
+	check(1)
+	tabs.markErrorLocked(b, "boom")
+	check(0)
+	if b.errText != "boom" {
+		t.Fatalf("errText = %q, want %q", b.errText, "boom")
+	}
+	tabs.markWorkingLocked(a, cancel)
+	tabs.markIdleLocked(a)
+	check(0)
+	if a.status != tabIdle {
+		t.Fatalf("status after cancel = %v, want idle", a.status)
+	}
+}
+
+// TestParallelTurnCap checks the cap on concurrent working tabs:
+// the active tab may start while fewer than maxParallelWorkingSessions
+// tabs work, is refused once the cap is reached, and is exempt while
+// it is already working (follow-up turns).
+func TestParallelTurnCap(t *testing.T) {
+	ag := core.NewAgent(nil, "test", "", nil)
+	iv := NewInteractive(InteractiveConfig{Agent: ag})
+	iv.mu.Lock()
+	defer iv.mu.Unlock()
+	for i := 0; i < 3; i++ {
+		iv.tabs.addTabLocked(&parallelTab{name: "t", agent: ag})
+	}
+	// Active tab is tabs[0] (idle); 0 working -> allowed.
+	if ok, _ := iv.parallelTurnAllowedLocked(); !ok {
+		t.Fatal("turn should be allowed with 0 working tabs")
+	}
+	_, cancel := context.WithCancel(context.Background())
+	iv.tabs.markWorkingLocked(iv.tabs.tabs[1], cancel)
+	iv.tabs.markWorkingLocked(iv.tabs.tabs[2], cancel)
+	if ok, _ := iv.parallelTurnAllowedLocked(); !ok {
+		t.Fatal("turn should be allowed with 2 working tabs")
+	}
+	iv.tabs.markWorkingLocked(iv.tabs.tabs[3], cancel)
+	if ok, reason := iv.parallelTurnAllowedLocked(); ok {
+		t.Fatal("turn should be refused with 3 working tabs")
+	} else if !strings.Contains(reason, "3 sesi") {
+		t.Fatalf("refusal should name the cap, got %q", reason)
+	}
+	// The active tab itself working is exempt (follow-up turn).
+	iv.tabs.markWorkingLocked(iv.tabs.tabs[0], cancel)
+	if ok, _ := iv.parallelTurnAllowedLocked(); !ok {
+		t.Fatal("follow-up turn on a working tab should be allowed")
+	}
+}
+
+// TestParallelTabSwitchKeepsBackgroundTurnRunning is the core
+// behaviour test: start a turn in tab 1, switch to tab 2, and the
+// first turn keeps running in the background; when it finishes, the
+// foreground is untouched and the tab settles to done with a summary.
+func TestParallelTabSwitchKeepsBackgroundTurnRunning(t *testing.T) {
+	agent1 := core.NewAgent(nil, "test", "", nil)
+	agent2 := core.NewAgent(nil, "test", "", nil)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	driver := func(_ context.Context, ag *core.Agent, _ string, sink func(core.AgentEvent)) error {
+		close(started)
+		<-release
+		assistant := provider.Message{
+			Role:    provider.RoleAssistant,
+			Content: []provider.Content{provider.TextBlock{Text: "selesai"}},
+		}
+		ag.SetMessages(append(ag.Messages(),
+			provider.Message{Role: provider.RoleUser, Content: []provider.Content{provider.TextBlock{Text: "kerjakan"}}},
+			assistant,
+		))
+		sink(core.EvAssistantMessage{Message: assistant})
+		return nil
+	}
+	iv := NewInteractive(InteractiveConfig{
+		Agent:        agent1,
+		PromptDriver: driver,
+		NewParallelAgent: func(path string) (*core.Agent, error) {
+			return agent2, nil
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	iv.runCtx = ctx
+
+	iv.startTurnWithImages(ctx, "kerjakan", nil)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("turn did not start")
+	}
+	// The turn is in flight on tab 1.
+	iv.mu.Lock()
+	if !iv.busy {
+		iv.mu.Unlock()
+		t.Fatal("foreground should be busy while tab 1 works")
+	}
+	iv.mu.Unlock()
+
+	// Switch to tab 2 (a session that has no tab yet).
+	iv.applySessionSelection("/tmp/fake-session-2.jsonl")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		iv.mu.Lock()
+		switched := len(iv.tabs.tabs) == 2 && iv.tabs.active == 1 && iv.agent == agent2
+		iv.mu.Unlock()
+		if switched {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("switch to tab 2 did not settle")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	iv.mu.Lock()
+	if iv.busy {
+		iv.mu.Unlock()
+		t.Fatal("foreground should be idle after switching away from the working tab")
+	}
+	if tab1 := iv.tabs.tabs[0]; tab1.status != tabWorking {
+		iv.mu.Unlock()
+		t.Fatalf("background tab status = %v, want working", tab1.status)
+	}
+	iv.mu.Unlock()
+
+	// Let the background turn finish. The foreground must not move.
+	close(release)
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		iv.mu.Lock()
+		done := iv.tabs.tabs[0].status == tabDone
+		iv.mu.Unlock()
+		if done {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("background turn did not settle to done")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	iv.mu.Lock()
+	if iv.agent != agent2 {
+		iv.mu.Unlock()
+		t.Fatal("foreground agent moved when the background turn finished")
+	}
+	if iv.busy {
+		iv.mu.Unlock()
+		t.Fatal("foreground became busy when the background turn finished")
+	}
+	tab1 := iv.tabs.tabs[0]
+	if tab1.summary != "selesai" {
+		iv.mu.Unlock()
+		t.Fatalf("background tab summary = %q, want %q", tab1.summary, "selesai")
+	}
+	iv.mu.Unlock()
+
+	// Switch back: the finished transcript is there.
+	iv.switchToTab(0)
+	iv.mu.Lock()
+	defer iv.mu.Unlock()
+	if iv.agent != agent1 {
+		t.Fatal("switching back did not restore tab 1's agent")
+	}
+	found := false
+	for _, m := range iv.agent.Messages() {
+		if m.Role == provider.RoleAssistant && strings.Contains(assistantText(m), "selesai") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("tab 1 transcript lost the background turn's reply")
+	}
+}
+
+// TestParallelTabCapRefusesFourthTurn checks the refusal surfaces as
+// a status error through the normal turn entry point.
+func TestParallelTabCapRefusesFourthTurn(t *testing.T) {
+	ag := core.NewAgent(nil, "test", "", nil)
+	iv := NewInteractive(InteractiveConfig{
+		Agent:        ag,
+		PromptDriver: func(context.Context, *core.Agent, string, func(core.AgentEvent)) error { return nil },
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	iv.runCtx = ctx
+	iv.mu.Lock()
+	_, cancelFn := context.WithCancel(context.Background())
+	defer cancelFn()
+	for i := 0; i < maxParallelWorkingSessions; i++ {
+		iv.tabs.addTabLocked(&parallelTab{name: "t", agent: ag})
+		iv.tabs.markWorkingLocked(iv.tabs.tabs[i+1], cancelFn)
+	}
+	iv.mu.Unlock()
+	iv.startTurnWithImages(ctx, "halo", nil)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		iv.mu.Lock()
+		err := iv.statusErr
+		busy := iv.busy
+		iv.mu.Unlock()
+		if err != "" || busy {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("cap refusal did not surface")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	iv.mu.Lock()
+	defer iv.mu.Unlock()
+	if iv.busy {
+		t.Fatal("turn started despite the cap")
+	}
+	if !strings.Contains(iv.statusErr, "3 sesi") {
+		t.Fatalf("statusErr = %q, want the cap message", iv.statusErr)
+	}
+}

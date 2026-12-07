@@ -25,14 +25,20 @@ type botSpec struct {
 	status    func() error
 	reset     func() error
 
+	// memoryMiB caps the daemon's heap (debug.SetMemoryLimit in botRun).
+	// 0 means the default 20 MiB.
+	memoryMiB int
+
 	// newAdapter builds the protocol adapter for the standalone
-	// daemon. Credential refresh stays generic in botRun.
-	newAdapter func(zotHome string) (bot.BotAdapter, error)
+	// daemon. Credential refresh stays generic in botRun. The
+	// provider/model are the backend the daemon started with; the
+	// adapter shows them in its one-line connect notice.
+	newAdapter func(zotHome, provider, model string) (bot.BotAdapter, error)
 }
 
 // botSpecs is the registry the dispatcher walks. Matrix is appended
 // in matrixcmd.go's init.
-var botSpecs = []*botSpec{telegramSpec()}
+var botSpecs = []*botSpec{telegramSpec(), whatsappSpec()}
 
 // specFor returns the spec matching subcommand or one of its aliases.
 func specFor(subcommand string) *botSpec {

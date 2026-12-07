@@ -1131,11 +1131,20 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 		}
 	}
 	startExtensionSession(extMgr, ag, r.CWD, "")
+	// parallelSessions tracks session files opened for background
+	// tabs so they are closed (flushed) at exit like the live one.
+	var parallelSessions []*core.Session
+	var parallelSessionsMu sync.Mutex
 	defer func() {
 		persistMu.Lock()
 		defer persistMu.Unlock()
 		if sess != nil {
 			sess.Close()
+		}
+		parallelSessionsMu.Lock()
+		defer parallelSessionsMu.Unlock()
+		for _, s := range parallelSessions {
+			s.Close()
 		}
 	}()
 
@@ -1279,6 +1288,60 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 			swarmMgr.SetActiveSession(newSess.ID)
 		}
 		return nil
+	}
+
+	// newParallelAgent builds a fresh agent bound to the session at
+	// path, for running a turn in a background tab. Unlike
+	// loadSession it never touches the live agent or the live
+	// session: the new agent gets its own per-message persistence
+	// hooks over its own session file, so its turns persist live
+	// without racing the foreground session. Extension sessions,
+	// swarm scoping, and shell environment stay with the foreground
+	// session; background tabs share the working directory and tool
+	// sandbox with it.
+	newParallelAgent := func(path string) (*core.Agent, error) {
+		if liveInteractiveAgent(iv, ag) == nil {
+			return nil, fmt.Errorf("no agent running; log in first")
+		}
+		newSess, msgs, err := core.OpenSession(path)
+		if err != nil {
+			return nil, err
+		}
+		a, _, _, err := buildAgent()
+		if err != nil {
+			_ = newSess.Close()
+			return nil, err
+		}
+		// Re-point persistence at the new session. buildAgent wired
+		// the hooks to the live session; a background agent writing
+		// there would corrupt the foreground transcript.
+		var sessMu sync.Mutex
+		a.OnMessageAppended = func(m provider.Message) {
+			sessMu.Lock()
+			defer sessMu.Unlock()
+			_ = newSess.AppendMessage(m)
+		}
+		a.OnUsage = func(cum provider.Usage) {
+			sessMu.Lock()
+			defer sessMu.Unlock()
+			_ = newSess.AppendUsage(cum, cum)
+		}
+		a.OnTranscriptCompacted = func(messages []provider.Message) {
+			sessMu.Lock()
+			defer sessMu.Unlock()
+			_ = newSess.AppendCompaction(messages)
+		}
+		msgs = trimMessagesForResume(msgs, 100)
+		a.SetMessages(msgs)
+		bindAgentSession(a, newSess)
+		if cum, last, uerr := core.SessionUsageDetail(path); uerr == nil {
+			a.SeedCost(cum)
+			a.SeedLastTurnUsage(last)
+		}
+		parallelSessionsMu.Lock()
+		parallelSessions = append(parallelSessions, newSess)
+		parallelSessionsMu.Unlock()
+		return a, nil
 	}
 
 	var newSession func(providerName, model string) error
@@ -1653,6 +1716,7 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 		ModelCatalog:                visibleModelCatalog,
 		CheckProviderEnabled:        CheckProviderEnabled,
 		NewSession:                  newSession,
+		NewParallelAgent:            newParallelAgent,
 		LoadSession:                 loadSession,
 		ChangeCWD:                   changeCWD,
 		CurrentSessionPath: func() string {

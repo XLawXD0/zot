@@ -2664,6 +2664,11 @@ type StatusBarParams struct {
 	// tell at a glance that the bot is live.
 	TelegramDaemonPID int
 
+	// WhatsAppDaemonJID is the linked number of the background
+	// whatsapp bot daemon, or "" when it is not running. Adds a
+	// small "wa bot (<number>)" tag to the cwd line.
+	WhatsAppDaemonJID string
+
 	// Execution names where model and tool work happens when it is not
 	// this process, for example "attached: host.sock". Empty means
 	// embedded execution and adds no tag.
@@ -2806,6 +2811,9 @@ func StatusBar(p StatusBarParams) []string {
 	}
 	if p.TelegramDaemonPID > 0 {
 		tags += fmt.Sprintf("telegram bot (pid %d) ", p.TelegramDaemonPID)
+	}
+	if p.WhatsAppDaemonJID != "" {
+		tags += fmt.Sprintf("wa bot (%s) ", p.WhatsAppDaemonJID)
 	}
 	if p.Execution != "" {
 		tags += p.Execution + " "

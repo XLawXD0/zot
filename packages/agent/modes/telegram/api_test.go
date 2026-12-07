@@ -218,3 +218,161 @@ func TestAdapterRunFailsBeforePollingWhenWebhookRemovalFails(t *testing.T) {
 		t.Fatalf("API calls = %q, want %q", got, want)
 	}
 }
+
+func TestAdapterRunSendsConnectNoticeOnce(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		mu    sync.Mutex
+		calls []string
+		sent  []map[string]any
+	)
+	client := testClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		endpoint := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
+		mu.Lock()
+		calls = append(calls, endpoint)
+		mu.Unlock()
+		switch endpoint {
+		case "getMe":
+			return telegramResponse(`{"ok":true,"result":{"id":1,"is_bot":true,"username":"zot_test"}}`), nil
+		case "deleteWebhook", "setMyCommands":
+			return telegramResponse(`{"ok":true,"result":true}`), nil
+		case "sendMessage":
+			body, err := io.ReadAll(req.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(body, &got); err != nil {
+				t.Fatal(err)
+			}
+			mu.Lock()
+			sent = append(sent, got)
+			mu.Unlock()
+			return telegramResponse(`{"ok":true,"result":{"message_id":1}}`), nil
+		case "getUpdates":
+			cancel()
+			return telegramResponse(`{"ok":true,"result":[]}`), nil
+		default:
+			t.Fatalf("unexpected endpoint %q", endpoint)
+			return nil, errors.New("unreachable")
+		}
+	}))
+	cfg := Config{BotToken: "test", BotID: 1, BotUsername: "zot_test", AllowedUserID: 42}
+	adapter := NewAdapter(client, &cfg, func(Config) error { return nil })
+	adapter.Provider = "dotai"
+	adapter.Model = "glm-5.3-flash"
+
+	err := adapter.Run(ctx, func(bot.InboundMessage) {}, func(bot.Command, bot.InboundMessage) {})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v, want context canceled", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"getMe", "deleteWebhook", "setMyCommands", "sendMessage", "getUpdates"}
+	if strings.Join(calls, ",") != strings.Join(want, ",") {
+		t.Fatalf("API calls = %v, want %v", calls, want)
+	}
+	if len(sent) != 1 {
+		t.Fatalf("sendMessage calls = %d, want 1", len(sent))
+	}
+	if sent[0]["chat_id"] != float64(42) {
+		t.Fatalf("notice chat_id = %v, want 42", sent[0]["chat_id"])
+	}
+	if sent[0]["text"] != "Zot terhubung — dotai/glm-5.3-flash" {
+		t.Fatalf("notice text = %q, want %q", sent[0]["text"], "Zot terhubung — dotai/glm-5.3-flash")
+	}
+}
+
+func TestAdapterRunSkipsConnectNoticeWhenUnpaired(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		mu    sync.Mutex
+		calls []string
+	)
+	client := testClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		endpoint := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
+		mu.Lock()
+		calls = append(calls, endpoint)
+		mu.Unlock()
+		switch endpoint {
+		case "getMe":
+			return telegramResponse(`{"ok":true,"result":{"id":1,"is_bot":true,"username":"zot_test"}}`), nil
+		case "deleteWebhook", "setMyCommands":
+			return telegramResponse(`{"ok":true,"result":true}`), nil
+		case "getUpdates":
+			cancel()
+			return telegramResponse(`{"ok":true,"result":[]}`), nil
+		default:
+			t.Fatalf("unexpected endpoint %q", endpoint)
+			return nil, errors.New("unreachable")
+		}
+	}))
+	// No AllowedUserID: nobody to notify.
+	cfg := Config{BotToken: "test", BotID: 1, BotUsername: "zot_test"}
+	adapter := NewAdapter(client, &cfg, func(Config) error { return nil })
+
+	err := adapter.Run(ctx, func(bot.InboundMessage) {}, func(bot.Command, bot.InboundMessage) {})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v, want context canceled", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, c := range calls {
+		if c == "sendMessage" {
+			t.Fatalf("API calls = %v, want no sendMessage when unpaired", calls)
+		}
+	}
+}
+
+func TestAdapterRunConnectNoticeFailureIsNotFatal(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var (
+		mu    sync.Mutex
+		calls []string
+	)
+	client := testClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		endpoint := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
+		mu.Lock()
+		calls = append(calls, endpoint)
+		mu.Unlock()
+		switch endpoint {
+		case "getMe":
+			return telegramResponse(`{"ok":true,"result":{"id":1,"is_bot":true,"username":"zot_test"}}`), nil
+		case "deleteWebhook", "setMyCommands":
+			return telegramResponse(`{"ok":true,"result":true}`), nil
+		case "sendMessage":
+			return telegramResponse(`{"ok":false,"description":"blocked","result":false}`), nil
+		case "getUpdates":
+			cancel()
+			return telegramResponse(`{"ok":true,"result":[]}`), nil
+		default:
+			t.Fatalf("unexpected endpoint %q", endpoint)
+			return nil, errors.New("unreachable")
+		}
+	}))
+	cfg := Config{BotToken: "test", BotID: 1, BotUsername: "zot_test", AllowedUserID: 42}
+	adapter := NewAdapter(client, &cfg, func(Config) error { return nil })
+
+	// The notice fails, but the daemon must still reach polling.
+	err := adapter.Run(ctx, func(bot.InboundMessage) {}, func(bot.Command, bot.InboundMessage) {})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v, want context canceled", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	found := false
+	for _, c := range calls {
+		if c == "getUpdates" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("API calls = %v, want getUpdates after a failed notice", calls)
+	}
+}

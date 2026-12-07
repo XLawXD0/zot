@@ -31,6 +31,11 @@ type sessionDialog struct {
 	// viewTop is the index of the first session currently drawn.
 	// Adjusted to follow the cursor on up/down moves.
 	viewTop int
+
+	// tabStatus maps session paths to their parallel-tab status, set
+	// by the host before Render so rows can show a status icon
+	// (● working, ○ idle, ✓ done, ✗ error). Empty means no tabs.
+	tabStatus map[string]tabStatus
 }
 
 // sessionDialogAction is returned by HandleKey.
@@ -43,6 +48,28 @@ type sessionDialogAction struct {
 }
 
 func newSessionDialog() *sessionDialog { return &sessionDialog{} }
+
+// SetTabStatus records parallel-tab statuses for the next Render.
+// Pass nil to clear.
+func (d *sessionDialog) SetTabStatus(m map[string]tabStatus) {
+	d.tabStatus = m
+}
+
+// formatRow renders a session row with the parallel-tab status icon
+// when the session has a tab. The icon is static here — the dialog
+// has no animation tick, unlike the tab strip, where a working tab
+// shows the animated spinner frame.
+func (d *sessionDialog) formatRow(s core.SessionSummary, maxWidth int) string {
+	row := formatSessionRowPlain(s, maxWidth)
+	if st, ok := d.tabStatus[s.Path]; ok {
+		row = st.icon() + " " + row
+		runes := []rune(row)
+		if len(runes) > maxWidth {
+			row = string(runes[:maxWidth-3]) + "..."
+		}
+	}
+	return row
+}
 
 // Open populates the dialog from root + cwd and shows it. Empty
 // sessions (zero messages) are filtered out so the currently-running
@@ -117,7 +144,7 @@ func (d *sessionDialog) Render(th tui.Theme, width int) []string {
 	if d.deleting {
 		s := d.sessions[d.cursor]
 		lines = append(lines, th.FG256(th.Muted, "permanently delete this session?"))
-		lines = append(lines, "  "+formatSessionRowPlain(s, width-2))
+		lines = append(lines, "  "+d.formatRow(s, width-2))
 		lines = append(lines, th.FG256(th.Muted, "press y to delete, enter/esc to cancel"))
 		lines = append(lines, frameRule(th, width))
 		return lines
@@ -147,7 +174,7 @@ func (d *sessionDialog) Render(th tui.Theme, width int) []string {
 	}
 	for i := d.viewTop; i < viewBot; i++ {
 		s := d.sessions[i]
-		plain := "  " + formatSessionRowPlain(s, width-2)
+		plain := "  " + d.formatRow(s, width-2)
 		if i == d.cursor {
 			lines = append(lines, th.PadHighlight(plain, width))
 		} else {
@@ -278,14 +305,15 @@ func (d *sessionDialog) HandleKey(k tui.Key) sessionDialogAction {
 		switch k.Kind {
 		case tui.KeyEnter:
 			title := strings.TrimSpace(d.rename)
+			path := ""
 			if title != "" && d.cursor < len(d.sessions) {
-				path := d.sessions[d.cursor].Path
+				path = d.sessions[d.cursor].Path
 				_ = core.RenameSession(path, title)
 				d.sessions[d.cursor].Title = title
 			}
 			d.renaming = false
 			d.rename = ""
-			return sessionDialogAction{Renamed: true}
+			return sessionDialogAction{Renamed: true, Path: path}
 		case tui.KeyEsc:
 			d.renaming = false
 			d.rename = ""

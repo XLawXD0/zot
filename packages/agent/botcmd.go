@@ -225,9 +225,13 @@ func botRun(spec *botSpec, rawTail []string, version string) error {
 			args.CWD = home
 		}
 	}
-	// Cap memory to the 20 MiB target the bot already runs under
-	// (GOMEMLIMIT/GOGC env vars no longer needed to start it).
-	debug.SetMemoryLimit(20 << 20)
+	// Cap memory to the spec's target (telegram 20 MiB, whatsapp 32 MiB)
+	// — GOMEMLIMIT/GOGC env vars no longer needed to start it.
+	memMiB := spec.memoryMiB
+	if memMiB <= 0 {
+		memMiB = 20
+	}
+	debug.SetMemoryLimit(int64(memMiB) << 20)
 	debug.SetGCPercent(20)
 
 	// Load the runtime catalog (cached discovery + models.json custom
@@ -257,7 +261,7 @@ func botRun(spec *botSpec, rawTail []string, version string) error {
 	} else if !ok {
 		return fmt.Errorf("%s is not configured — run `zot %s setup` first", spec.name, spec.subcommand)
 	}
-	adapter, err := spec.newAdapter(ZotHome())
+	adapter, err := spec.newAdapter(ZotHome(), resolved.Provider, resolved.Model)
 	if err != nil {
 		return err
 	}
@@ -465,16 +469,19 @@ func telegramSpec() *botSpec {
 		setup:     telegramBotSetup,
 		status:    telegramBotStatus,
 		reset:     telegramBotReset,
-		newAdapter: func(zotHome string) (bot.BotAdapter, error) {
+		newAdapter: func(zotHome, provider, model string) (bot.BotAdapter, error) {
 			cfg, err := telegram.LoadConfig(zotHome)
 			if err != nil {
 				return nil, err
 			}
-			return telegram.NewAdapter(
+			adapter := telegram.NewAdapter(
 				telegram.NewClient(cfg.BotToken),
 				&cfg,
 				func(c telegram.Config) error { return telegram.SaveConfig(zotHome, c) },
-			), nil
+			)
+			adapter.Provider = provider
+			adapter.Model = model
+			return adapter, nil
 		},
 	}
 }

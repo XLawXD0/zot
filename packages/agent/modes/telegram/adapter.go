@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/patriceckhart/zot/packages/agent/modes/bot"
@@ -18,6 +19,14 @@ type Adapter struct {
 	Cfg *Config
 
 	Save func(Config) error
+
+	// Provider and Model name the backend the daemon started with;
+	// they are shown in the one-line connect notice.
+	Provider string
+	Model    string
+
+	mu       sync.Mutex
+	notified bool
 }
 
 // NewAdapter creates a Telegram adapter.
@@ -91,7 +100,32 @@ func (a *Adapter) Run(ctx context.Context,
 		fmt.Fprintln(stderr(), "telegram: setMyCommands:", err)
 	}
 
+	// Tell the owner the daemon is up, once per start. This sits
+	// outside the poll loop below, so a transient long-poll reconnect
+	// never re-sends it.
+	a.notifyConnect(ctx)
+
 	return a.pollLoop(ctx, handler, commandHandler)
+}
+
+// notifyConnect sends the one-line "connected" notice to the paired
+// owner, once per daemon start. No owner paired yet means nobody to
+// tell; a failed send is logged and never fatal.
+func (a *Adapter) notifyConnect(ctx context.Context) {
+	a.mu.Lock()
+	if a.notified {
+		a.mu.Unlock()
+		return
+	}
+	a.notified = true
+	a.mu.Unlock()
+
+	if a.Cfg.AllowedUserID == 0 {
+		return
+	}
+	if err := a.Client.SendMessage(ctx, a.Cfg.AllowedUserID, bot.ConnectNotice(a.Provider, a.Model), 0); err != nil {
+		fmt.Fprintln(stderr(), "telegram: connect notice:", err)
+	}
 }
 
 // pollLoop long-polls Telegram for updates and dispatches them.

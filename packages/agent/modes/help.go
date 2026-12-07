@@ -20,6 +20,7 @@ var helpKeyRows = [][2]string{
 	{"ctrl+u / ctrl+k", "delete to start / end of line"},
 	{"ctrl+a / ctrl+e", "jump to start / end of line"},
 	{"alt+← / alt+→", "jump one word back / forward"},
+	{"alt+1..9", "switch to a parallel session tab"},
 	{"ctrl+l", "redraw the screen"},
 	{"ctrl+o", "expand / collapse long tool results"},
 	{"pgup / pgdn", "scroll the chat one page up / down"},

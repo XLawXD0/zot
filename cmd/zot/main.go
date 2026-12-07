@@ -15,9 +15,9 @@ import (
 // local builds. Defaults make `zot --version` print something sensible
 // when built without ldflags.
 var (
-	// 0.5.0-mod is the fork default: a modded build of upstream 0.5.0.
+	// 0.5.0-mod-0.1 is the fork default: a modded build of upstream 0.5.0.
 	// Release builds override it with -ldflags "-X main.version=...".
-	version = "0.5.0-mod"
+	version = "0.5.0-mod-0.1"
 	commit  = ""
 	date    = ""
 )

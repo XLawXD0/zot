@@ -112,7 +112,7 @@ func TestAttachedModeLeavesAutomaticCompactionToHost(t *testing.T) {
 	if compact {
 		t.Fatal("attached context measurement enabled local compaction")
 	}
-	if err := iv.compactBetweenTurns(context.Background()); err != nil {
+	if err := iv.compactBetweenTurns(context.Background(), agent); err != nil {
 		t.Fatalf("attached boundary compaction: %v", err)
 	}
 }

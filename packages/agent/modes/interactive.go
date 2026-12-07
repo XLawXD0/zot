@@ -18,6 +18,7 @@ import (
 	"github.com/patriceckhart/zot/packages/agent/extproto"
 	keymapcfg "github.com/patriceckhart/zot/packages/agent/keymap"
 	"github.com/patriceckhart/zot/packages/agent/modes/telegram"
+	"github.com/patriceckhart/zot/packages/agent/modes/whatsapp"
 	"github.com/patriceckhart/zot/packages/agent/skills"
 	"github.com/patriceckhart/zot/packages/agent/swarm"
 	"github.com/patriceckhart/zot/packages/agent/tools"
@@ -280,6 +281,17 @@ type InteractiveConfig struct {
 	// persistence is disabled, including runs started with --no-session.
 	NewSession func(providerName, model string) error
 
+	// NewParallelAgent builds a fresh agent bound to the session at
+	// path, with its own per-message persistence hook, for running a
+	// turn in a background tab. The returned agent's transcript is
+	// loaded from the session file (trimmed resume window, like
+	// LoadSession). When nil, session switches fall back to the
+	// legacy LoadSession path: the shared agent swaps transcripts
+	// and parallel turns are not available (an in-flight turn is
+	// disturbed by the swap, as before). Wired by the CLI; embedders
+	// that don't wire it keep single-agent behaviour.
+	NewParallelAgent func(path string) (*core.Agent, error)
+
 	// LoadSession swaps the current session for the one at path. The
 	// callback returns the new agent message slice so the TUI can invalidate.
 	LoadSession func(path string) error
@@ -433,6 +445,9 @@ type chatCacheKey struct {
 	chatTimestampInterval int
 	chatTimestampDate     string
 	showReasoning         bool
+	// tabs encodes the tab strip's visible state (active tab, names,
+	// statuses, activity). Any tab change invalidates the cache.
+	tabs string
 }
 
 // QuickModelShortcut is one configured quick model switch slot.
@@ -474,8 +489,12 @@ type Interactive struct {
 	ed   *tui.Editor
 	rend *tui.Renderer
 
-	mu        sync.Mutex
-	agent     *core.Agent
+	mu    sync.Mutex
+	agent *core.Agent
+	// tabs is the parallel-session registry. The active tab owns
+	// i.agent; background tabs keep running their own agent loops.
+	// All tab mutations happen with i.mu held (see parallel_tabs.go).
+	tabs      *parallelTabs
 	reasoning tui.ReasoningPreview
 	streaming strings.Builder // what's currently painted on screen
 	streamOn  bool
@@ -520,6 +539,7 @@ type Interactive struct {
 	modelRefresh     chan modelRefreshResult
 	startupPreDone   chan startupPreResult
 	tgbotStartDone   chan tgbotStartResult
+	wabotStartDone   chan wabotStartResult
 	cancelTurn       context.CancelFunc
 	scrollOffset     int // rows from the bottom; 0 = pinned to latest
 	prevScrollOffset int // last value redraw snapped against; tracks intent
@@ -780,6 +800,7 @@ func NewInteractive(cfg InteractiveConfig) *Interactive {
 		modelRefresh:      make(chan modelRefreshResult, 1),
 		startupPreDone:    make(chan startupPreResult, 1),
 		tgbotStartDone:    make(chan tgbotStartResult, 1),
+		wabotStartDone:    make(chan wabotStartResult, 1),
 		dialog:            newLoginDialog(),
 		modelDialog:       newModelDialog(),
 		llamaDialog:       newLlamaDialog(),
@@ -804,6 +825,15 @@ func NewInteractive(cfg InteractiveConfig) *Interactive {
 		spin:              newSpinner(cfg.Theme),
 		inputHistoryIndex: -1,
 		reloadErrors:      append([]string(nil), cfg.StartupExtensionErrors...),
+	}
+	// The first tab owns the startup session. Its name comes from the
+	// session file (title / alias / first prompt) when one exists.
+	{
+		path := ""
+		if cfg.CurrentSessionPath != nil {
+			path = cfg.CurrentSessionPath()
+		}
+		i.tabs = newParallelTabs(cfg.Agent, path, lookupTabName(i.sessionsRoot(), cfg.CWD, path, cfg.Agent))
 	}
 	i.modelDialog.catalog = cfg.ModelCatalog
 	i.rescueDialog.catalog = cfg.ModelCatalog
@@ -1075,6 +1105,17 @@ func (i *Interactive) Run(ctx context.Context) error {
 			}
 			i.mu.Unlock()
 			i.invalidate()
+		case result := <-i.wabotStartDone:
+			i.mu.Lock()
+			if result.ok {
+				i.statusOK = fmt.Sprintf("whatsapp: bot daemon aktif (pid %d) — %s", result.pid, result.note)
+				i.statusErr = ""
+			} else {
+				i.statusErr = "whatsapp: bot daemon gagal start — cek " + whatsapp.LogPath(i.cfg.ZotHome)
+				i.statusOK = ""
+			}
+			i.mu.Unlock()
+			i.invalidate()
 		case result := <-i.startupPreDone:
 			i.applyStartupPreResult(result)
 			i.invalidate()
@@ -1117,7 +1158,11 @@ func (i *Interactive) Run(ctx context.Context) error {
 			// of its inline editors (spawn task or prompt composer)
 			// is active so the cursor blink in those editors works
 			// the same way it does inside btw.
-			if i.busy || i.btwDialog.Loading() || i.swarmDialog.NeedsTickRefresh() || i.mcpDialog.NeedsTickRefresh() {
+			//
+			// A working parallel tab animates its strip spinner the
+			// same way, so it also needs the tick even while the
+			// foreground session is idle.
+			if i.busy || i.btwDialog.Loading() || i.swarmDialog.NeedsTickRefresh() || i.mcpDialog.NeedsTickRefresh() || i.tabs.anyWorking() {
 				requestRedraw()
 			}
 		}
@@ -1151,7 +1196,9 @@ func (i *Interactive) chatCacheKeyLocked(cols int) (chatCacheKey, bool) {
 	// Live turns mutate streaming/tool-call state at high frequency;
 	// keep those on the old rebuild path. The cache targets the common
 	// idle case where only the editor contents changed between redraws.
-	if i.busy || i.streamOn || i.streamFlushPending || i.timeline.Active() {
+	// A working background tab animates the strip spinner, so it also
+	// bypasses the cache.
+	if i.busy || i.streamOn || i.streamFlushPending || i.timeline.Active() || i.tabs.anyWorking() {
 		return chatCacheKey{}, false
 	}
 	var rev uint64
@@ -1180,6 +1227,7 @@ func (i *Interactive) chatCacheKeyLocked(cols int) (chatCacheKey, bool) {
 		chatTimestamps:        i.view.ChatTimestamps,
 		chatTimestampDate:     i.view.ChatTimestampDate,
 		chatTimestampInterval: tui.ChatTimestampInterval(i.view.ChatTimestampIntervalMinutes),
+		tabs:                  i.tabs.stripKeyLocked(),
 	}, true
 }
 
@@ -1312,7 +1360,11 @@ func (i *Interactive) buildChatLocked(cols int) []string {
 
 	// Startup information always precedes the conversation, even when it
 	// arrives after the first prompt. Runtime notes remain near the editor.
-	chat = append(i.startupBlockLocked(cols), chat...)
+	// The parallel-session strip sits between the banner and the
+	// timeline (only when more than one tab exists).
+	head := i.startupBlockLocked(cols)
+	head = append(head, i.tabs.renderStripLocked(i.cfg.Theme, cols)...)
+	chat = append(head, chat...)
 
 	// Strip trailing blank rows so the chat content sits flush
 	// against the new "blank above status bar" row added by the
@@ -1671,6 +1723,7 @@ func (i *Interactive) redraw() {
 		CompactionFallbacks: i.compactionFallbacksSinceInput,
 		FailedCompactions:   i.failedCompactionsSinceInput,
 		TelegramDaemonPID:   i.telegramDaemonPID(),
+		WhatsAppDaemonJID:   i.whatsappDaemonJID(),
 		Execution:           i.executionTag(),
 		Cols:                cols,
 	})
@@ -2554,6 +2607,10 @@ func (i *Interactive) handleKey(ctx context.Context, k tui.Key) (done bool) {
 		if act.Renamed {
 			i.mu.Lock()
 			i.programNameLoaded = false
+			// A renamed session's tab shows the new title.
+			if tab := i.tabs.tabByPathLocked(act.Path); tab != nil {
+				tab.name = lookupTabName(i.sessionsRoot(), i.cfg.CWD, act.Path, tab.agent)
+			}
 			i.mu.Unlock()
 		}
 		if act.Select {
@@ -2767,6 +2824,16 @@ func (i *Interactive) handleKey(ctx context.Context, k tui.Key) (done bool) {
 
 	if slot := quickModelShortcutSlot(k); slot > 0 {
 		i.applyQuickModelShortcut(slot)
+		return false
+	}
+
+	// Alt+1..9 switches to a parallel session tab (mirrors the
+	// Ctrl+1..9 model shortcuts above). Alt+digit arrives as an
+	// ESC-prefixed rune on most terminals; terminals that emit a
+	// composed Unicode character for Option+digit won't trigger it,
+	// so /tab <n> exists as the fallback.
+	if slot := tabShortcutSlot(k); slot > 0 {
+		i.switchToTab(slot - 1)
 		return false
 	}
 
@@ -3504,6 +3571,7 @@ func (i *Interactive) ApplyChangedCWDWithStartupContext(ag *core.Agent, provider
 func (i *Interactive) applyChangedCWD(ag *core.Agent, provider, model, cwd string, startupContextPaths []string) {
 	i.mu.Lock()
 	i.agent = ag
+	i.syncActiveTabAgentLocked(ag)
 	i.cfg.CWD = cwd
 	i.view.ForgetShellCWD()
 	i.cfg.StartupContextPaths = append([]string(nil), startupContextPaths...)
@@ -4112,6 +4180,19 @@ func quickModelShortcutSlot(k tui.Key) int {
 			return 0
 		}
 	} else if !k.Ctrl {
+		return 0
+	}
+	return int(k.Rune - '0')
+}
+
+// tabShortcutSlot mirrors quickModelShortcutSlot for parallel tabs:
+// Alt+1..9 selects tab 1..9. Ctrl+digit stays reserved for the model
+// shortcuts, and a bare digit is editor text.
+func tabShortcutSlot(k tui.Key) int {
+	if k.Kind != tui.KeyRune || k.Rune < '1' || k.Rune > '9' {
+		return 0
+	}
+	if !k.Alt {
 		return 0
 	}
 	return int(k.Rune - '0')
@@ -4982,6 +5063,20 @@ func (i *Interactive) runSlash(ctx context.Context, cmd string) (done bool) {
 		i.view.ForgetShellCWD()
 		i.view.TailLimit = 0
 		i.view.InvalidateRenderCache()
+		// /new retargets the active tab at the fresh session (same
+		// agent object, new file). The old session stays reachable
+		// via /sessions, where it opens as its own tab.
+		if tab := i.tabs.activeTabLocked(); tab != nil {
+			tab.status = tabIdle
+			tab.cancel = nil
+			tab.activity = ""
+			tab.summary = ""
+			tab.errText = ""
+			if i.cfg.CurrentSessionPath != nil {
+				tab.path = i.cfg.CurrentSessionPath()
+			}
+			tab.name = "sesi baru"
+		}
 		i.mu.Unlock()
 		if i.cfg.ConfirmGate != nil {
 			i.cfg.ConfirmGate.Reset()
@@ -5093,7 +5188,25 @@ func (i *Interactive) runSlash(ctx context.Context, cmd string) (done bool) {
 	case "/settings":
 		i.openSettingsDialog()
 	case "/sessions":
+		i.mu.Lock()
+		i.sessionDialog.SetTabStatus(i.tabs.statusByPathLocked())
+		i.mu.Unlock()
 		i.sessionDialog.Open(i.sessionsRoot(), i.cfg.CWD)
+	case "/tab":
+		// Switch to a parallel session tab by number: /tab 2.
+		// Alt+1..9 is the same action from the keyboard.
+		n := 0
+		if len(parts) >= 2 {
+			n, _ = strconv.Atoi(parts[1])
+		}
+		if n < 1 {
+			i.mu.Lock()
+			i.statusErr = "usage: /tab <n> — switch to session tab n"
+			i.statusOK = ""
+			i.mu.Unlock()
+			break
+		}
+		i.switchToTab(n - 1)
 	case "/jump":
 		i.openJumpDialog(parts[1:])
 	case "/btw":
@@ -5204,6 +5317,8 @@ func (i *Interactive) runSlash(ctx context.Context, cmd string) (done bool) {
 		i.openTelegramDialog()
 	case "/tgbot":
 		i.doTgbot(parts[1:])
+	case "/wabot":
+		i.doWabot(parts[1:])
 	case "/session":
 		if len(parts) >= 2 {
 			action := parts[1]
@@ -5442,6 +5557,7 @@ func (i *Interactive) doLogout(target string) {
 		// it so prompts can't go out with the stale client, and hint at
 		// /login.
 		i.agent = nil
+		i.syncActiveTabAgentLocked(nil)
 		i.statusOK = "logged out of " + strings.Join(providers, ", ") + ". type /login to sign back in."
 	} else {
 		i.statusOK = "logged out of " + strings.Join(providers, ", ")
@@ -5789,17 +5905,143 @@ func (i *Interactive) applySessionDeletion(path string) {
 	i.mu.Unlock()
 }
 
+// switchToTab moves the foreground to the tab at idx (0-based).
+// A running turn on the tab left behind keeps going in the
+// background; a working target tab shows its live state when the
+// user returns to it.
+func (i *Interactive) switchToTab(idx int) {
+	i.mu.Lock()
+	if i.tabs == nil || idx < 0 || idx >= len(i.tabs.tabs) || idx == i.tabs.active {
+		i.mu.Unlock()
+		return
+	}
+	tab := i.tabs.tabs[idx]
+	i.attachTabLocked(tab)
+	i.statusOK = "sesi: " + tab.name
+	i.statusErr = ""
+	i.mu.Unlock()
+	i.invalidate()
+}
+
+// attachTabLocked swaps the foreground onto tab: the tab's agent
+// becomes i.agent, its transcript becomes the view, and the busy /
+// cancel state follows the tab (a working tab hands over its cancel
+// function so esc still interrupts it). The outgoing tab keeps its
+// agent and any in-flight turn untouched, and prompts typed for it
+// travel with it in tab.queued. The caller must hold i.mu.
+func (i *Interactive) attachTabLocked(tab *parallelTab) {
+	if i.tabs == nil {
+		return
+	}
+	// Park the outgoing tab's pending input on the tab it was typed
+	// for, then pick up the incoming tab's parked input.
+	if cur := i.tabs.activeTabLocked(); cur != nil && cur != tab {
+		cur.queued = append(cur.queued, i.queued...)
+		i.queued = nil
+	}
+	i.tabs.setActiveLocked(tab)
+	i.agent = tab.agent
+	i.busy = tab.status == tabWorking
+	if tab.status == tabWorking {
+		i.cancelTurn = tab.cancel
+	} else {
+		i.cancelTurn = nil
+	}
+	i.resetStreamingStateLocked()
+	i.toolCalls = map[string]*tui.ToolCallView{}
+	i.toolOrder = nil
+	i.toolGate = map[string]int{}
+	i.queued = append(i.queued, tab.queued...)
+	tab.queued = nil
+	i.helpBlock = nil
+	i.scrollOffset = 0
+	i.prevChatLen = 0
+	i.prevChatCols = 0
+	i.extNotes = nil
+	i.view.InvalidateRenderCache()
+	i.chatCacheValid = false
+	if tab.agent != nil {
+		i.view.Messages = tab.agent.Messages()
+		i.cumUsage = tab.agent.Cost()
+		if last := tab.agent.LastTurnUsage(); last.InputTokens > 0 || last.CacheReadTokens > 0 || last.CacheWriteTokens > 0 {
+			i.lastCtxInput = last.InputTokens + last.CacheReadTokens + last.CacheWriteTokens
+		} else {
+			i.lastCtxInput = 0
+		}
+		if len(i.view.Messages) > initialResumeTailLimit {
+			i.view.TailLimit = initialResumeTailLimit
+		} else {
+			i.view.TailLimit = 0
+		}
+	} else {
+		i.view.Messages = nil
+		i.view.TailLimit = 0
+		i.cumUsage = provider.Usage{}
+		i.lastCtxInput = 0
+	}
+}
+
+// syncActiveTabAgentLocked re-points the active tab at a rebuilt
+// agent (login, /model swap, /cd). The turn is guaranteed idle at
+// these sites, so the tab settles to idle. The caller must hold i.mu.
+func (i *Interactive) syncActiveTabAgentLocked(ag *core.Agent) {
+	tab := i.tabs.activeTabLocked()
+	if tab == nil {
+		return
+	}
+	tab.agent = ag
+	tab.status = tabIdle
+	tab.cancel = nil
+	tab.activity = ""
+	tab.summary = ""
+	tab.errText = ""
+	if i.cfg.CurrentSessionPath != nil {
+		tab.path = i.cfg.CurrentSessionPath()
+	}
+	tab.name = lookupTabName(i.sessionsRoot(), i.cfg.CWD, tab.path, ag)
+}
+
+// parallelTurnAllowedLocked enforces the cap on concurrent working
+// tabs. The active tab itself is exempt (a follow-up turn on an
+// already-working tab is not a new working session). The caller must
+// hold i.mu.
+func (i *Interactive) parallelTurnAllowedLocked() (bool, string) {
+	tab := i.tabs.activeTabLocked()
+	if tab == nil || tab.status == tabWorking {
+		return true, ""
+	}
+	if i.tabs.workingCountLocked() >= maxParallelWorkingSessions {
+		return false, fmt.Sprintf("sudah %d sesi bekerja bersamaan — tunggu satu selesai, atau batalkan dengan esc", maxParallelWorkingSessions)
+	}
+	return true, ""
+}
+
 // applySessionSelection loads the given session via the cli-provided
 // callback and snaps the viewport to the bottom (the latest message)
 // so the user lands at the live tail of the resumed conversation.
 func (i *Interactive) applySessionSelection(path string) {
-	if i.cfg.LoadSession == nil {
+	if i.cfg.NewParallelAgent == nil && i.cfg.LoadSession == nil {
 		i.mu.Lock()
 		i.statusErr = "session loading is not wired in this build"
 		i.mu.Unlock()
 		return
 	}
 	i.mu.Lock()
+	// A tab already owns this session: switch to it synchronously.
+	// Its turn (if any) keeps running — attach only swaps the view.
+	if tab := i.tabs.tabByPathLocked(path); tab != nil {
+		i.attachTabLocked(tab)
+		i.resetCompactionCountsLocked()
+		i.awaitingInitialUserMessage = false
+		i.view.ForgetShellCWD()
+		i.statusOK = "resumed session: " + path
+		i.statusErr = ""
+		i.parkedTurn = 0
+		i.parkedTotal = 0
+		i.mu.Unlock()
+		i.invalidate()
+		return
+	}
 	if i.sessionLoading {
 		i.statusErr = "already resuming a session"
 		i.mu.Unlock()
@@ -5813,6 +6055,49 @@ func (i *Interactive) applySessionSelection(path string) {
 	i.invalidate()
 
 	go func() {
+		// Parallel path: build a dedicated agent for the session so
+		// the tab can run its own turns without disturbing the
+		// session left behind.
+		if i.cfg.NewParallelAgent != nil {
+			agent, err := i.cfg.NewParallelAgent(path)
+			i.mu.Lock()
+			defer i.mu.Unlock()
+			i.sessionLoading = false
+			if err != nil {
+				i.statusErr = err.Error()
+				i.statusOK = ""
+				i.invalidate()
+				return
+			}
+			tab := &parallelTab{
+				name:  lookupTabName(i.sessionsRoot(), i.cfg.CWD, path, agent),
+				path:  path,
+				agent: agent,
+			}
+			i.tabs.addTabLocked(tab)
+			i.attachTabLocked(tab)
+			i.resetCompactionCountsLocked()
+			i.awaitingInitialUserMessage = false
+			i.view.ForgetShellCWD()
+			i.statusOK = "resumed session: " + path
+			i.statusErr = ""
+			i.parkedTurn = 0
+			i.parkedTotal = 0
+			agent.SetServiceTier(provider.ServiceTierAuto)
+			i.invalidate()
+			return
+		}
+		// Legacy embedder fallback: the shared agent swaps
+		// transcripts (today's behaviour). Keep the active tab in
+		// sync so the strip still shows the right session.
+		if i.cfg.LoadSession == nil {
+			i.mu.Lock()
+			defer i.mu.Unlock()
+			i.sessionLoading = false
+			i.statusErr = "session loading is not wired in this build"
+			i.invalidate()
+			return
+		}
 		err := i.cfg.LoadSession(path)
 		i.mu.Lock()
 		defer i.mu.Unlock()
@@ -5855,6 +6140,11 @@ func (i *Interactive) applySessionSelection(path string) {
 			} else {
 				i.view.TailLimit = 0
 			}
+		}
+		if tab := i.tabs.activeTabLocked(); tab != nil {
+			tab.path = path
+			tab.name = lookupTabName(i.sessionsRoot(), i.cfg.CWD, path, i.agent)
+			tab.agent = i.agent
 		}
 		i.invalidate()
 	}()
@@ -6031,6 +6321,7 @@ func (i *Interactive) swapModel(prov, model string, builder func(string, string)
 
 	i.mu.Lock()
 	i.agent = ag
+	i.syncActiveTabAgentLocked(ag)
 	i.cfg.Provider = p
 	i.cfg.Model = md
 	if rescue {
@@ -6098,6 +6389,7 @@ func (i *Interactive) handleAuthEvent(ev auth.Event) {
 			}
 		}
 		i.agent = ag
+		i.syncActiveTabAgentLocked(ag)
 		i.cfg.Provider = prov
 		i.cfg.Model = model
 		i.statusErr = ""
@@ -6504,11 +6796,30 @@ func (i *Interactive) startTurnRun(parent context.Context, prompt string, images
 		prompt, instructions = i.preloadPinnedPromptLocked(prompt)
 		ctx = core.WithPinnedInstructions(ctx, instructions)
 	}
+	// Parallel tabs: this turn belongs to the active tab. Refuse a
+	// new working session past the cap; a follow-up turn on a tab
+	// that is already working is not a new working session.
+	turnTab := i.tabs.activeTabLocked()
+	if ok, reason := i.parallelTurnAllowedLocked(); !ok {
+		cancel()
+		i.statusErr = reason
+		i.statusOK = ""
+		i.mu.Unlock()
+		i.invalidate()
+		return
+	}
+	// Capture the tab and agent for the turn goroutine below. The
+	// user may switch tabs mid-turn; the goroutine must keep talking
+	// to this tab's agent, never to whatever i.agent points at later.
+	turnAgent := i.agent
 	i.busy = true
 	i.programOutcome = "working"
 	i.syncProgramStatusLocked()
 	i.spin.Start()
 	i.cancelTurn = cancel
+	if turnTab != nil {
+		i.tabs.markWorkingLocked(turnTab, cancel)
+	}
 	i.statusErr = ""
 	i.statusOK = ""
 	// A lifetime observer owns live output, including another client's turn.
@@ -6550,38 +6861,77 @@ func (i *Interactive) startTurnRun(parent context.Context, prompt string, images
 	i.invalidate()
 
 	sink := func(ev core.AgentEvent) {
-		i.handleEvent(ev)
+		// Route each event to the live UI only while this tab is
+		// still in the foreground; otherwise it only updates the
+		// tab's activity line. The lock makes the check and the
+		// dispatch atomic against tab switches.
+		i.mu.Lock()
+		i.handleEventForTabLocked(turnTab, ev)
+		i.mu.Unlock()
 		i.invalidate()
 	}
 
 	go func() {
 		// Keep compaction on the active loop goroutine, never racing tools
 		// or another provider call. Restore an embedder's hook before settling.
-		previous := i.agent.BeforeNextTurn
-		i.agent.BeforeNextTurn = func(ctx context.Context) error {
+		previous := turnAgent.BeforeNextTurn
+		turnAgent.BeforeNextTurn = func(ctx context.Context) error {
 			if previous != nil {
 				if err := previous(ctx); err != nil {
 					return err
 				}
 			}
-			return i.compactBetweenTurns(ctx)
+			return i.compactBetweenTurns(ctx, turnAgent)
 		}
 		var err error
 		if i.cfg.PromptDriverWithImages != nil {
-			err = i.cfg.PromptDriverWithImages(ctx, i.agent, prompt, images, sink)
+			err = i.cfg.PromptDriverWithImages(ctx, turnAgent, prompt, images, sink)
 		} else if i.cfg.PromptDriver != nil {
-			err = i.cfg.PromptDriver(ctx, i.agent, prompt, sink)
+			err = i.cfg.PromptDriver(ctx, turnAgent, prompt, sink)
 		} else if continueExisting {
-			err = i.agent.Continue(ctx, sink)
+			err = turnAgent.Continue(ctx, sink)
 		} else if tool != nil {
 			stopTracking := i.cfg.Extensions.TrackToolCall(tool.call.ID, tool.origin)
-			err = i.agent.PromptWithTool(ctx, prompt, tool.call, tool.origin, sink)
+			err = turnAgent.PromptWithTool(ctx, prompt, tool.call, tool.origin, sink)
 			stopTracking()
 		} else {
-			err = i.agent.Prompt(ctx, prompt, images, sink)
+			err = turnAgent.Prompt(ctx, prompt, images, sink)
 		}
-		i.agent.BeforeNextTurn = previous
+		turnAgent.BeforeNextTurn = previous
 		i.mu.Lock()
+		// The tab always settles, even when backgrounded. Foreground
+		// display state (busy, streaming, queue, rescue, flush)
+		// belongs to the active tab only — a background finish must
+		// never clear it.
+		isActive := i.tabs.isActiveLocked(turnTab)
+		switch {
+		case ctx.Err() != nil:
+			// Cancelled by the user: idle, not an error.
+			if turnTab != nil {
+				i.tabs.markIdleLocked(turnTab)
+			}
+		case err != nil:
+			if turnTab != nil {
+				i.tabs.markErrorLocked(turnTab, err.Error())
+			}
+		default:
+			if turnTab != nil {
+				i.tabs.markDoneLocked(turnTab, lastAssistantSummary(turnAgent, 120))
+				i.tabs.refreshTabNameLocked(turnTab)
+			}
+		}
+		if !isActive {
+			// Background finish: drop the agent's own queued
+			// messages on cancel/error so they don't fire later
+			// under a different session. The foreground queue is
+			// untouched — it belongs to the active tab.
+			if ctx.Err() != nil || err != nil {
+				turnAgent.DrainQueuedMessages()
+			}
+			i.mu.Unlock()
+			i.invalidate()
+			return
+		}
 		i.busy = false
 		// Don't touch streamPending / streamFlushPending here — the
 		// pacer may still be draining the final deltas and needs to
@@ -6646,39 +6996,47 @@ func (i *Interactive) startTurnRun(parent context.Context, prompt string, images
 			flush()
 		}
 		i.mu.Lock()
+		// The tab may have been backgrounded while FlushSession ran
+		// unlocked above. In that case the foreground queue now
+		// belongs to another tab: leave it alone and don't launch
+		// follow-ups, rescue, or compaction for this turn.
+		stillActive := i.tabs.isActiveLocked(turnTab)
+		if !stillActive {
+			offer = false
+			recoverContextOverflow = false
+		}
 		awaitingPre := i.awaitingStartupPre
 		// Pop the next queued message, if any, and relaunch.
 		var next queuedPrompt
 		var hasNext bool
-		if !awaitingPre && len(i.queued) > 0 && ctx.Err() == nil && err == nil {
+		if stillActive && !awaitingPre && len(i.queued) > 0 && ctx.Err() == nil && err == nil && !i.busy {
 			next, i.queued = i.queued[0], i.queued[1:]
 			hasNext = true
 		}
 		// If the turn was cancelled or errored, drop the queue so the
 		// user isn't bombarded with stale messages after an interrupt.
 		if ctx.Err() != nil || (err != nil && !recoverContextOverflow) {
-			i.queued = nil
-			if i.agent != nil {
-				i.agent.DrainQueuedMessages()
+			if stillActive {
+				i.queued = nil
 			}
+			turnAgent.DrainQueuedMessages()
 		}
 		// Decide whether the next thing to do is an auto-compaction.
 		// Only fires when the turn completed cleanly AND no host-side
 		// or agent-side queued messages are waiting (otherwise a queued
 		// message would race the condense).
-		agentQueued := 0
-		if i.agent != nil {
-			agentQueued = i.agent.QueuedMessageCount()
+		agentQueued := turnAgent.QueuedMessageCount()
+		shouldAutoCompact := stillActive && !awaitingPre && !hasNext && agentQueued == 0 && err == nil && ctx.Err() == nil && i.shouldAutoCompactLocked()
+		if stillActive {
+			i.finishProgramStatusLocked(ctx, err, hasNext || recoverContextOverflow || shouldAutoCompact)
 		}
-		shouldAutoCompact := !awaitingPre && !hasNext && agentQueued == 0 && err == nil && ctx.Err() == nil && i.shouldAutoCompactLocked()
-		i.finishProgramStatusLocked(ctx, err, hasNext || recoverContextOverflow || shouldAutoCompact)
 		i.mu.Unlock()
 		i.invalidate()
 		parent := i.runCtx
 		if parent == nil {
 			parent = context.Background()
 		}
-		if awaitingPre {
+		if awaitingPre && stillActive {
 			i.completeStartupPre()
 			return
 		}
@@ -6823,6 +7181,24 @@ func (i *Interactive) shouldAutoCompactLocked() bool {
 func (i *Interactive) handleEvent(ev core.AgentEvent) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	i.handleEventLocked(ev)
+}
+
+// handleEventForTabLocked routes one agent event from tab's turn:
+// live UI updates only while tab is the foreground tab, otherwise a
+// short activity note on the tab. Background output must never
+// hijack the foreground view. The caller must hold i.mu.
+func (i *Interactive) handleEventForTabLocked(tab *parallelTab, ev core.AgentEvent) {
+	if tab == nil || i.tabs.isActiveLocked(tab) {
+		i.handleEventLocked(ev)
+	} else {
+		i.tabs.noteEventLocked(tab, ev)
+	}
+}
+
+// handleEventLocked applies one agent event to the live UI. It must
+// be called with i.mu held.
+func (i *Interactive) handleEventLocked(ev core.AgentEvent) {
 	switch e := ev.(type) {
 	case core.EvUserMessage:
 		if !i.awaitingInitialUserMessage {

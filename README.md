@@ -13,7 +13,7 @@
   <a href="https://www.zot.sh">zot.sh</a>
 </p>
 
-> **Fork note:** this is a fork of [patriceckhart/zot](https://github.com/patriceckhart/zot) with a much more capable Telegram bot: live per-tool-call progress, a full in-bot command menu (`/menu`), model/session switching from Telegram, custom-provider setup from the bot itself, and daemon control from the TUI (`/tgbot`). Update checks, changelogs, and `zot update` all point at this fork's releases, not upstream's. Everything else works as upstream.
+> **Fork note:** this is a fork of [patriceckhart/zot](https://github.com/patriceckhart/zot) with a much more capable Telegram bot: live per-tool-call progress, a full in-bot command menu (`/menu`), model/session switching from Telegram, custom-provider setup from the bot itself, and daemon control from the TUI (`/tgbot`). It also adds a WhatsApp bot (`/wabot`, linked-device via whatsmeow). Update checks, changelogs, and `zot update` all point at this fork's releases, not upstream's. Everything else works as upstream.
 
 ## What is it?
 
@@ -24,6 +24,7 @@ Yet another coding agent harness, lightweight and written (vibe-slopped) in go.
 - built-in tools (read, write, edit, bash, glob).
 - three run modes (interactive tui, print, json).
 - built-in telegram bot — upgraded in this fork with live progress, a full command menu, and in-bot provider/model/session management; see [Telegram bot](#telegram-bot).
+- built-in whatsapp bot — linked-device daemon (QR or pairing-code setup), same commands as Telegram; see [WhatsApp bot](#whatsapp-bot).
 - extensions in any language via subprocess + json-rpc. None installed by default; opt in with `zot ext install` or `zot --ext`. See [docs/extensions.md](docs/extensions.md).
 - user and extension themes via JSON; see [docs/themes.md](docs/themes.md).
 - standing instructions via `AGENTS.md` files (global and per-project); see [Persistent instructions](#persistent-instructions-agentsmd).
@@ -68,12 +69,12 @@ Installs the latest tagged release of the fork. For the newest (unreleased) code
 ```bash
 git clone https://github.com/XLawXD0/zot
 cd zot
-go build -o ~/.local/bin/zot ./cmd/zot   # fastest; produces a 0.5.0-mod build
+go build -o ~/.local/bin/zot ./cmd/zot   # fastest; produces a 0.5.0-mod-0.1 build
 make build        # also fetches docs first; produces ./bin/zot
 make install      # into $GOPATH/bin
 ```
 
-Make sure `~/.local/bin` (or `$GOPATH/bin`) is on your `$PATH`. Source builds report version `0.5.0-mod` and never show the update banner — see [Updating](#updating).
+Make sure `~/.local/bin` (or `$GOPATH/bin`) is on your `$PATH`. Source builds report version `0.5.0-mod-0.1` and never show the update banner — see [Updating](#updating).
 
 ### Prebuilt binaries
 
@@ -83,10 +84,10 @@ Every release on this fork's [releases page](https://github.com/XLawXD0/zot/rele
 
 zot tells you when a new version of this fork is out, and updating takes one command:
 
-- **How you find out:** release installs check this fork's releases on startup (at most once every 12 hours) and show a yellow `update available` banner at the top of the TUI, with the new version, a `run: zot update` hint, and a link to the release notes. The first launch after an upgrade also shows the release notes for every version since the last one you saw. Source builds (`0.5.0-mod`) never show the banner — they are dev builds, not releases.
+- **How you find out:** release installs check this fork's releases on startup (at most once every 12 hours) and show a yellow `update available` banner at the top of the TUI, with the new version, a `run: zot update` hint, and a link to the release notes. The first launch after an upgrade also shows the release notes for every version since the last one you saw. Source builds (`0.5.0-mod-0.1`) never show the banner — they are dev builds, not releases.
 - **Check without installing:** `zot update --check` prints the newest release and whether you are behind.
 - **Update a release install:** `zot update` downloads the matching archive for your OS/arch from this fork, verifies its SHA-256 against `checksums.txt`, and swaps the binary in place. Or just re-run the one-liner above.
-- **Update a source build:** `git pull` and rebuild (`go build -o ~/.local/bin/zot ./cmd/zot`). `zot update` does not apply here — a `0.5.0-mod` build compares newer than any `0.0.x` release tag, so it reports "already up to date".
+- **Update a source build:** `git pull` and rebuild (`go build -o ~/.local/bin/zot ./cmd/zot`). `zot update` does not apply here — a `0.5.0-mod-0.1` build compares newer than any `0.0.x` release tag, so it reports "already up to date".
 - **Watch releases on GitHub:** use **Watch → Custom → Releases** on the [repo page](https://github.com/XLawXD0/zot) to get notified of every new release.
 
 > **Do not update from upstream.** The upstream installer (`zot.sh`) and upstream releases are plain zot without this fork's Telegram work — installing them replaces the fork build and you lose the Telegram commands, the progress display, and `/tgbot`. Always update from this fork.
@@ -598,6 +599,7 @@ Slash command names are case-insensitive in the TUI and messaging backends; argu
 | `/fast [on\|off\|ultrafast]` | Open the Responses service tier picker, or set a tier directly with an argument. Off by default. |
 | `/llama` | Connect to the configured llama.cpp router, load, unload, or remove cached models, and search/download GGUF models from Hugging Face with live progress. Shown after llama.cpp login is configured. |
 | `/sessions` | Resume a previous session for this directory. |
+| `/tab <n>` | Switch to parallel session tab n (or press `alt+1..9`). |
 | `/new` | Persist the current conversation and start a fresh session in the same directory. Unavailable with `--no-session`. |
 | `/session` | Show the current session UUID and alias, inspect its `timeline`, `export` to a portable `.zotsession` file, `import` one back in, `fork` from a past user message, view its branch `tree`, or `copy-id` to the clipboard. Opens a picker without an argument. Default export destination is `~/Downloads`. |
 | `/jump` | Scroll the chat to a previous turn (or `/jump <text>` to filter). |
@@ -611,6 +613,8 @@ Slash command names are case-insensitive in the TUI and messaging backends; argu
 | `/mcp [add\|reload\|help]` | Open the MCP server manager (list, add, sign in, enable or disable, exposure, tools, reconnect, remove, each with a one-key shortcut). `add` opens the add wizard directly, `reload` reconnects all servers without restarting extensions, `help` prints text status. `reconnect`, `login`, and `logout` with a server name work in every mode. |
 | `/reload-ext` | Hot-reload all extensions (re-read manifests, respawn subprocesses, rebuild tool registry). |
 | `/telegram` | Start, stop, or show status of the Telegram bot daemon (takes `connect` / `disconnect` / `status` as an optional argument; opens a picker without one). `connect` starts the background daemon with the TUI's current provider, model, working directory, and session; `disconnect` stops it. Alias: `/tg`. |
+| `/tgbot [status\|start\|stop]` | Manage the Telegram bot daemon directly, without the picker (same daemon as `/telegram connect`). |
+| `/wabot [status\|start\|stop]` | Manage the WhatsApp bot daemon directly (linked-device daemon, same commands as `/tgbot` but for WhatsApp). |
 | `/settings` | Change persistent settings, including inline images, auto-swarm, and the auto-compact threshold. Changes take effect immediately and are saved to `$ZOT_HOME/config.json`. The main settings footer shows the running zot version when there is room. |
 | `/clear` | Clear the chat transcript. |
 | `/exit` | Exit zot. |
@@ -630,6 +634,16 @@ After a shell command finishes, `up` / `down` input history recalls it with the 
 New sessions show a readable alias such as `[chatty-lake]` beside their title or first prompt. The alias is a stable lookup name, separate from the editable display title.
 
 Shows previous sessions for the current working directory, newest first, with timestamp, model, message count, cost, and the first user prompt. Pick one with `up`/`down`, `enter` to resume, `r` to rename, `d` to delete, or `esc` to cancel. Deletion requires confirmation and permanently removes the session file; the currently active session cannot be deleted. zot swaps the current session file for the selected one and replays the full transcript (including tool calls) into the agent. Sessions remember the model they ended on, so resuming picks up on that exact model even if your global default changed.
+
+### Sesi paralel
+
+Switching sessions no longer stops the session you leave behind. Each session runs as its own tab with its own agent loop in the same process, so you can start a long task in one tab, switch to another, and keep working while the first one finishes.
+
+- **Strip tab.** Once a second tab exists, a strip appears under the banner and above the timeline: `[1] fix-login ● [2] terjemahan ○ [3] riset ✓`. The active tab is highlighted. Icons: animated spinner = working, `○` = idle, `✓` = done, `✗` = error.
+- **Pindah tab.** `alt+1..9` (or `/tab <n>`) switches tabs. `/sessions` opens a tab for the picked session and shows each row's status icon; `/new` retargets the current tab at a fresh session (the old one stays reachable via `/sessions`).
+- **Latar tidak membajak.** Output from a background tab never appears in the foreground view — only its tab icon and activity change. When it finishes, the tab shows `✓` (or `✗` on error); switch back to read the reply. Prompts typed for a tab follow that tab when you switch away and back.
+- **Batas.** At most 3 tabs may work at the same time; a 4th turn is refused with a clear message instead of starting. Idle tabs cost almost nothing (their transcript stays in memory, bounded by the 100-message resume window). Each working tab holds its transcript plus one provider client, so memory grows linearly per working tab.
+- **Batasan.** Tabs share the working directory and tool sandbox — don't run conflicting file edits in two tabs at once. Extensions, the swarm dashboard, and the shell environment stay bound to the foreground session. Between-turns compaction runs only on the foreground tab; a background turn that hits a context overflow is marked as an error — switch to it and retry (the retry compacts first). The Telegram bot daemon is untouched: it still runs one session per bot.
 
 ### `/session`
 
@@ -1675,6 +1689,7 @@ Type `/telegram` in the running TUI to open a picker with **connect**, **disconn
 - **disconnect** stops the daemon (same as `/tgbot stop`).
 - **status** reports whether the daemon is running and its pid.
 - The status bar shows a `telegram bot (pid N)` tag while the daemon runs.
+- When the daemon connects, it sends the owner one short message — `Zot terhubung — <provider>/<model>` — once per start. If nobody has claimed the bot yet there is nobody to tell; a failed send is logged, never fatal.
 - `/telegram connect` / `/telegram disconnect` / `/telegram status` (or `/tg`) also work as direct commands without the picker.
 
 The daemon continues the TUI's open session (or the latest session when the TUI session file is locked, reading a snapshot of its history). Chat with it from Telegram; use `/telegram` or `/tgbot` in the TUI to stop it.
@@ -1722,6 +1737,7 @@ Upstream's bot only understands `/start`, `/help`, `/status`, and `/stop`, and s
 - **Agent control:** `/study` (deep-dive mode), `/reasoning` and `/fast` (thinking effort), `/jail` / `/unjail` (permission prompts), `/jump` (resume a past turn), `/btw` (side note without interrupting), `/settings`, `/skills`, `/logout`, `/cd`, `/rename`.
 - **Custom providers from the bot:** `/addprovider` walks you through adding a provider — pick a known one or paste a base URL, then paste the key when asked. The key message is intercepted before it reaches the session transcript. Re-adding a provider keeps its existing model list. `/addmodel <provider> <id...>` adds model IDs by hand. See [Custom providers](#custom-providers) for the `models.json` format and key rules.
 - **Daemon from the TUI:** `/tgbot status`, `/tgbot start`, and `/tgbot stop` manage the standalone daemon without leaving the TUI, and `/telegram connect` starts it too — one connection, no separate in-TUI bridge. `/tgbot start` launches it detached with the TUI's current provider, model, working directory, and session; if the TUI session file is locked, the daemon reads a snapshot of its history and continues in its own session file. While the daemon runs, the status bar shows a `telegram bot (pid N)` tag.
+- **Connect notice:** when the daemon starts and connects, it sends the owner one short `Zot terhubung — <provider>/<model>` message, once per start (never on a transient long-poll reconnect).
 - **Remembered provider/model:** the daemon saves the last-used provider and model to `config.json`; a plain restart reuses them, and `/model` in Telegram saves them too.
 - **Low memory:** the daemon caps itself at 20 MiB (`GOMEMLIMIT=20MiB`, GC 20%) so it stays light on small servers.
 
@@ -1729,7 +1745,56 @@ Upstream's bot only understands `/start`, `/help`, `/status`, and `/stop`, and s
 
 The messenger functionality is split in two layers. A generic, protocol-agnostic core lives in `packages/agent/modes/bot`: it owns the turn queue, agent prompting, built-in command dispatch (`/start`, `/help`, `/status`, `/stop`), status formatting, and per-turn credential refresh. Concrete transports implement the small `BotAdapter` interface (inbound polling, sending replies, a typing indicator, and optional protocol-specific status text); the Telegram support in `packages/agent/modes/telegram` is one such adapter.
 
-This means additional messaging backends (Discord, Slack, Signal, and similar) can be added by implementing `BotAdapter` in a new package and wiring up a subcommand. No changes to the runner, agent, or core are required. Channel IDs are opaque strings owned by the adapter, so the shared runner stays free of protocol-specific types.
+This means additional messaging backends (Discord, Slack, Signal, and similar) can be added by implementing `BotAdapter` in a new package and wiring up a subcommand. No changes to the runner, agent, or core are required. Channel IDs are opaque strings owned by the adapter, so the shared runner stays free of protocol-specific types. WhatsApp (`packages/agent/modes/whatsapp`, built on whatsmeow) is the second adapter using this core.
+
+## WhatsApp bot
+
+zot can also run as a WhatsApp bot so you can DM it from WhatsApp. Unlike Telegram, WhatsApp has no Bot API: the daemon connects as a **linked device of your own phone number** (WhatsApp Web multi-device protocol, via whatsmeow), so it behaves like any linked device — including the part where the session can expire (401) and needs re-pairing.
+
+### From inside the TUI
+
+Type `/wabot` in the running TUI:
+
+- **status** reports whether the daemon is running and the linked number.
+- **start** launches the daemon with the TUI's current provider, model, working directory, and session (same as `zot whatsapp-bot start`).
+- **stop** stops the daemon.
+- The status bar shows a `wa bot (<number>)` tag while the daemon runs.
+- When the daemon connects, it sends the paired user the same one-line `Zot terhubung — <provider>/<model>` notice, once per start — but only once someone has claimed the bot; before that there is nobody to tell.
+
+There is no `/whatsapp connect` bridge: like Telegram since v5.1, the daemon is the only WhatsApp connection.
+
+### Standalone daemon
+
+```bash
+zot whatsapp-bot setup                 # scan a QR code to link this machine
+zot whatsapp-bot setup --code 62812... # ...or get an 8-digit pairing code instead
+zot whatsapp-bot run       # foreground: run in this terminal (ctrl+c to stop)
+zot whatsapp-bot start     # background: detach and return immediately
+zot whatsapp-bot stop      # SIGTERM the background bot (SIGKILL after 5s)
+zot whatsapp-bot logs -f   # tail $ZOT_HOME/logs/wa.log (omit -f to just cat)
+zot whatsapp-bot status    # linked number, paired user, running/stopped
+zot whatsapp-bot reset     # forget the linked number, paired user, and session
+# short alias: `zot wa ...` is accepted for every subcommand
+```
+
+Setup flow:
+
+1. Run `zot whatsapp-bot setup` and scan the QR code from your phone (WhatsApp > Linked devices > Link a device). The QR refreshes if it expires; the setup waits up to 3 minutes. With `--code <number>` you get an 8-digit code instead (enter it at WhatsApp > Linked devices > Link with phone number — it expires quickly, so have the screen open first).
+2. Run `zot whatsapp-bot start` (background) or `zot whatsapp-bot run` (foreground).
+3. Send any message to this number from WhatsApp. The first sender claims the bot; every other sender is rejected. (Usually that first sender is you, messaging your own number from your phone.)
+
+From then on, any DM is forwarded to the agent as a user prompt. Attached photos or `image/*` documents are downloaded and passed to vision-capable models. Video captions come through as text, but the video itself is not downloaded. In-bot commands are the same as Telegram's (`/help`, `/status`, `/stop`, `/menu`, `/model`, `/sessions`, …), except there is no live progress editing: each tool call is sent as its own message instead of editing one status message.
+
+State lives in `$ZOT_HOME/whatsapp.json` (linked number + paired user, mode 0600) and `$ZOT_HOME/whatsapp/store.db` (session keys, mode 0600). The daemon caps itself at 32 MiB heap (`GOMEMLIMIT=32MiB`, GC 20%) — slightly more than Telegram's 20 MiB, because the WhatsApp stack keeps more state in memory.
+
+### Limitations (read before relying on it)
+
+- **Sessions expire.** A linked device can be logged out by WhatsApp (401) with no warning — the daemon then stops and logs `logged out`. Re-pair with `zot whatsapp-bot reset` followed by `zot whatsapp-bot setup`. This is the same failure mode jadibot bots have; there is no way to re-pair without the phone.
+- **Missed messages are not replayed.** Messages sent while the daemon is stopped are not always recoverable — WhatsApp does not replay them the way Telegram's `getUpdates` does. Keep the daemon running (or restart it promptly) if you expect replies.
+- **DMs only.** Groups, status broadcasts, and channels are ignored.
+- **One number, one user.** The bot is paired with a single WhatsApp user, like the Telegram bot.
+- **Videos and voice notes are not downloaded.** Only their captions (if any) reach the agent. Stickers are ignored.
+- **No live progress editing.** Tool calls arrive as separate messages; the final answer is sent as usual.
 
 ## Development
 

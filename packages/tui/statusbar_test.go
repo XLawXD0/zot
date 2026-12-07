@@ -272,3 +272,35 @@ func TestStatusBarTelegramDaemonTag(t *testing.T) {
 		t.Fatalf("cwd line should have no telegram tag when daemon is stopped, got %q", stopped[1])
 	}
 }
+
+// TestStatusBarWhatsAppDaemonTag verifies the daemon number tag is
+// shown on the cwd line while the whatsapp bot daemon runs, and that
+// no whatsapp tag appears when the daemon is not running.
+func TestStatusBarWhatsAppDaemonTag(t *testing.T) {
+	lines := StatusBar(StatusBarParams{
+		Theme:             Dark,
+		Provider:          "openai",
+		Model:             "gpt-5.5",
+		CWD:               "/tmp/x",
+		WhatsAppDaemonJID: "6281234567890",
+		Cols:              200,
+	})
+	if len(lines) != 2 {
+		t.Fatalf("want 2 lines, got %d: %q", len(lines), lines)
+	}
+	plain := stripANSI(lines[1])
+	if !strings.Contains(plain, "wa bot (6281234567890) - /tmp/x") {
+		t.Fatalf("cwd line should include daemon number tag before cwd, got %q", plain)
+	}
+
+	stopped := StatusBar(StatusBarParams{
+		Theme:    Dark,
+		Provider: "openai",
+		Model:    "gpt-5.5",
+		CWD:      "/tmp/x",
+		Cols:     200,
+	})
+	if strings.Contains(stripANSI(stopped[1]), "wa bot") {
+		t.Fatalf("cwd line should have no whatsapp tag when daemon is stopped, got %q", stopped[1])
+	}
+}
