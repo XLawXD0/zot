@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -26,7 +27,9 @@ func TestConfigRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat config: %v", err)
 	}
-	if fi.Mode().Perm() != 0o600 {
+	// Windows has no Unix permission bits: files written 0600 still
+	// stat as 0666 there, so only enforce the mode on Unix.
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Fatalf("config mode = %o, want 0600", fi.Mode().Perm())
 	}
 	got, err := LoadConfig(home)
@@ -158,11 +161,12 @@ func TestOpenStoreUnpaired(t *testing.T) {
 	defer db.Close()
 
 	// The store file must be private: it will hold identity keys.
+	// (Windows has no Unix permission bits, so skip the check there.)
 	fi, err := os.Stat(StorePath(home))
 	if err != nil {
 		t.Fatalf("stat store: %v", err)
 	}
-	if fi.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Fatalf("store mode = %o, want 0600", fi.Mode().Perm())
 	}
 	if got := filepath.Dir(StorePath(home)); got != StoreDir(home) {
