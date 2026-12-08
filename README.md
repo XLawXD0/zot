@@ -34,7 +34,7 @@ Yet another coding agent harness, lightweight and written (vibe-slopped) in go.
 
 ## Install
 
-### One-liner (macOS, Linux)
+### One-liner (macOS, Linux, Android/Termux)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/XLawXD0/zot/main/install.sh | bash
@@ -43,10 +43,17 @@ curl -fsSL https://raw.githubusercontent.com/XLawXD0/zot/main/install.sh | bash
 Detects your OS and architecture, downloads the latest release from this fork, verifies the SHA-256 against the release's `checksums.txt`, extracts the binary, and drops it in `/usr/local/bin`, `~/.local/bin`, or `~/bin`, whichever is writable first. On Termux (Android) it picks the android build instead — the linux build crashes there because Android's seccomp policy blocks the `faccessat2` syscall Go uses. Pass a version or prefix to pin:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/XLawXD0/zot/main/install.sh | bash -s -- v0.0.1 ~/bin
+curl -fsSL https://raw.githubusercontent.com/XLawXD0/zot/main/install.sh | bash -s -- v0.0.2 ~/bin
 ```
 
-> **First release pending:** the one-liner downloads from this fork's [releases page](https://github.com/XLawXD0/zot/releases). Until the first release is cut, install from source below — the one-liner starts working as soon as the first release exists.
+> **Releases:** the one-liner downloads from this fork's [releases page](https://github.com/XLawXD0/zot/releases). The latest release is `v0.0.2`.
+
+Supported devices (every release ships a binary for each of these):
+
+- **Linux** — amd64 and arm64 (PC, server, VPS, Raspberry Pi)
+- **macOS** — Intel (amd64) and Apple Silicon (arm64)
+- **Windows** — amd64, via the PowerShell one-liner below
+- **Android** — arm64 only, via Termux (the installer picks the android build automatically in Termux)
 
 ### One-liner (Windows, PowerShell)
 
