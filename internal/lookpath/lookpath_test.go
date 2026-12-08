@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -38,8 +39,14 @@ func TestLookPath(t *testing.T) {
 	})
 
 	t.Run("skips non-executable files and directories", func(t *testing.T) {
-		if _, err := LookPath("plain"); !errors.Is(err, exec.ErrNotFound) {
-			t.Fatalf("LookPath(\"plain\") err = %v, want ErrNotFound", err)
+		// Windows has no Unix permission bits: os.Stat reports 0666
+		// for every regular file, so a 0644 file still looks
+		// executable there. Same class of issue as the 0600 file-mode
+		// assertions skipped on Windows elsewhere in this repo.
+		if runtime.GOOS != "windows" {
+			if _, err := LookPath("plain"); !errors.Is(err, exec.ErrNotFound) {
+				t.Fatalf("LookPath(\"plain\") err = %v, want ErrNotFound", err)
+			}
 		}
 		if _, err := LookPath("dirtool"); !errors.Is(err, exec.ErrNotFound) {
 			t.Fatalf("LookPath(\"dirtool\") err = %v, want ErrNotFound", err)
@@ -60,7 +67,7 @@ func TestLookPath(t *testing.T) {
 		if want := filepath.Join(other, "bash"); got != want {
 			t.Fatalf("LookPath(path) = %q, want %q", got, want)
 		}
-		if _, err := LookPath(filepath.Join(bin, "plain")); !errors.Is(err, exec.ErrNotFound) {
+		if _, err := LookPath(filepath.Join(bin, "plain")); runtime.GOOS != "windows" && !errors.Is(err, exec.ErrNotFound) {
 			t.Fatalf("LookPath(non-executable path) err = %v, want ErrNotFound", err)
 		}
 	})
