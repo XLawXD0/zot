@@ -40,9 +40,12 @@ type Renderer struct {
 	// logViewportTop/logHardwareRow track where that logical buffer sits
 	// in the terminal's visible viewport so we can diff safely, and bail
 	// out to clear+replay when the diff would touch rows that are no
-	// longer addressable.
+	// longer addressable. logTop is the pinned top band (the parallel
+	// tab strip) from the previous DrawLog call; it is painted above
+	// the logical viewport, never scrolled with it.
 	logChat        []string
 	logBottom      []string
+	logTop         []string
 	logLines       []string
 	logViewportTop int
 	logHardwareRow int
@@ -134,6 +137,7 @@ func (r *Renderer) Resize(cols, rows int) {
 		r.prev = nil
 		r.logChat = nil
 		r.logBottom = nil
+		r.logTop = nil
 		r.logLines = nil
 		r.logViewportTop = 0
 		r.logHardwareRow = 0
@@ -175,6 +179,7 @@ func (r *Renderer) Clear() {
 	r.prev = nil
 	r.logChat = nil
 	r.logBottom = nil
+	r.logTop = nil
 	r.logLines = nil
 	r.logViewportTop = 0
 	r.logHardwareRow = 0
@@ -417,8 +422,10 @@ func (r *Renderer) Draw(lines []string, cursorRow, cursorCol int) {
 }
 
 // DrawHistory displays a bounded history frame without modifying native
-// scrollback. Cursor coordinates are relative to bottom, as in DrawLog.
-func (r *Renderer) DrawHistory(chat, bottom []string, cursorBottomRow, cursorCol int) {
+// scrollback. top is a pinned band (the parallel tab strip) painted
+// above the history window; it never scrolls with the chat. Cursor
+// coordinates are relative to bottom, as in DrawLog.
+func (r *Renderer) DrawHistory(top, chat, bottom []string, cursorBottomRow, cursorCol int) {
 	if r.mouseSelection != nil {
 		return
 	}
@@ -426,10 +433,10 @@ func (r *Renderer) DrawHistory(chat, bottom []string, cursorBottomRow, cursorCol
 		_, _ = io.WriteString(r.out, SeqAltScreenOn)
 		r.history = &Renderer{out: r.out, cols: r.cols, rows: r.rows, theme: r.theme}
 	}
-	frame := append(append([]string(nil), chat...), bottom...)
+	frame := append(append(append([]string(nil), top...), chat...), bottom...)
 	cursorRow := cursorBottomRow
 	if cursorRow >= 0 {
-		cursorRow += len(chat)
+		cursorRow += len(top) + len(chat)
 	}
 	r.history.Draw(frame, cursorRow, cursorCol)
 	r.historyBottomRows = len(bottom)
@@ -441,7 +448,7 @@ func (r *Renderer) BottomScreenRow(row int) int {
 	if r.history != nil {
 		return r.rows - r.historyBottomRows + row
 	}
-	return len(r.logChat) + row - r.logViewportTop
+	return len(r.logChat) + row - r.logViewportTop + len(r.logTop)
 }
 
 // CloseHistory restores the main screen, including its saved cursor. Call on
@@ -456,8 +463,11 @@ func (r *Renderer) CloseHistory() {
 // DrawLog renders zot in the terminal's main screen as normal terminal
 // flow rather than a fixed full-screen frame. Chat lines are emitted into
 // native scrollback and the bottom block is redrawn in place at the end.
-// Cursor coordinates are relative to bottom, not the full frame.
-func (r *Renderer) DrawLog(chat, bottom []string, cursorBottomRow, cursorCol int) {
+// top is a pinned band (the parallel tab strip) painted at the very top
+// of the viewport on every frame; it is not part of the logical buffer
+// and never scrolls with the chat. Cursor coordinates are relative to
+// bottom, not the full frame.
+func (r *Renderer) DrawLog(top, chat, bottom []string, cursorBottomRow, cursorCol int) {
 	if r.mouseSelection != nil {
 		return
 	}
@@ -467,6 +477,19 @@ func (r *Renderer) DrawLog(chat, bottom []string, cursorBottomRow, cursorCol int
 	}
 	if len(bottom) == 0 {
 		bottom = []string{""}
+	}
+	topFrame := make([]string, len(top))
+	for i, line := range top {
+		topFrame[i] = paintBackgroundRow(truncateToWidth(line, r.cols), r.cols, r.theme)
+	}
+	// The logical viewport is the terminal minus the pinned band: the
+	// band occupies the top rows of the screen, so only viewRows
+	// logical rows are visible below it. With no band (single tab)
+	// viewRows == r.rows and every computation below is identical
+	// to the pre-band behavior.
+	viewRows := r.rows - len(topFrame)
+	if viewRows < 1 {
+		viewRows = 1
 	}
 	chatFrame := make([]string, len(chat))
 	for i, line := range chat {
@@ -518,7 +541,11 @@ func (r *Renderer) DrawLog(chat, bottom []string, cursorBottomRow, cursorCol int
 	// that never blinks, because we keep "showing" it before the
 	// terminal can blink it off. Bailing out here lets the OS run
 	// its blink cycle.
-	if r.logInit && cursorBottomRow == r.cursorRow && cursorCol == r.cursorCol && sameLines(lines, r.logLines) {
+	//
+	// The pinned band is part of the comparison too: a working tab's
+	// spinner animates the strip without touching the chat buffer,
+	// and skipping the repaint here would freeze the spinner.
+	if r.logInit && cursorBottomRow == r.cursorRow && cursorCol == r.cursorCol && sameLines(lines, r.logLines) && sameLines(topFrame, r.logTop) {
 		return
 	}
 
@@ -541,6 +568,12 @@ func (r *Renderer) DrawLog(chat, bottom []string, cursorBottomRow, cursorCol int
 				// the old one.
 				w.WriteString(SeqCursorHome)
 				w.WriteString(SeqClearToEnd)
+				// With a band, logical rows start below it; the band
+				// rows are repainted by the overlay step after the
+				// diff pass.
+				if len(topFrame) > 0 {
+					w.WriteString(MoveTo(len(topFrame)+1, 1))
+				}
 			} else {
 				w.WriteString(SeqClearScreenNoHome)
 				// Purging scrollback invalidates native terminal selections.
@@ -550,7 +583,9 @@ func (r *Renderer) DrawLog(chat, bottom []string, cursorBottomRow, cursorCol int
 				if purgeScrollback {
 					w.WriteString(r.clearScrollbackSeq())
 				}
-				w.WriteString(MoveTo(1, 1))
+				// Logical rows start below the pinned band; with no
+				// band this is the same MoveTo(1, 1) as before.
+				w.WriteString(MoveTo(len(topFrame)+1, 1))
 			}
 		}
 		for idx, line := range lines[firstRow:] {
@@ -562,7 +597,7 @@ func (r *Renderer) DrawLog(chat, bottom []string, cursorBottomRow, cursorCol int
 			w.WriteString(line)
 		}
 		r.logHardwareRow = len(lines) - 1
-		r.logViewportTop = len(lines) - r.rows
+		r.logViewportTop = len(lines) - viewRows
 		if r.logViewportTop < 0 {
 			r.logViewportTop = 0
 		}
@@ -575,16 +610,16 @@ func (r *Renderer) DrawLog(chat, bottom []string, cursorBottomRow, cursorCol int
 		if targetRow >= len(lines) {
 			targetRow = len(lines) - 1
 		}
-		viewportBottom := r.logViewportTop + r.rows - 1
+		viewportBottom := r.logViewportTop + viewRows - 1
 		if targetRow > viewportBottom {
 			currentScreenRow := r.logHardwareRow - r.logViewportTop
 			if currentScreenRow < 0 {
 				currentScreenRow = 0
 			}
-			if currentScreenRow >= r.rows {
-				currentScreenRow = r.rows - 1
+			if currentScreenRow >= viewRows {
+				currentScreenRow = viewRows - 1
 			}
-			moveToBottom := r.rows - 1 - currentScreenRow
+			moveToBottom := viewRows - 1 - currentScreenRow
 			if moveToBottom > 0 {
 				w.WriteString("\x1b[" + itoa(moveToBottom) + "B")
 			}
@@ -628,7 +663,7 @@ func (r *Renderer) DrawLog(chat, bottom []string, cursorBottomRow, cursorCol int
 	wasInitialized := r.logInit
 	bottomShrunkAboveViewport := false
 	if len(bottomFrame) < len(r.logBottom) {
-		newViewportTop := len(lines) - r.rows
+		newViewportTop := len(lines) - viewRows
 		if newViewportTop < 0 {
 			newViewportTop = 0
 		}
@@ -640,7 +675,7 @@ func (r *Renderer) DrawLog(chat, bottom []string, cursorBottomRow, cursorCol int
 	// Graphics cannot be updated by a text-row diff. Repaint when either
 	// visible frame has images, including removal of an editor thumbnail.
 	hasVisibleImage := func(frame []string) bool {
-		for _, line := range frame[max(0, len(frame)-r.rows):] {
+		for _, line := range frame[max(0, len(frame)-viewRows):] {
 			if containsImageEscape(line) {
 				return true
 			}
@@ -648,13 +683,19 @@ func (r *Renderer) DrawLog(chat, bottom []string, cursorBottomRow, cursorCol int
 		return false
 	}
 	imageRepaint := hasVisibleImage(lines) || hasVisibleImage(r.logLines)
-	full := !wasInitialized || len(r.logLines) == 0 || bottomShrunkAboveViewport || imageRepaint
+	// A change in band height (strip appearing or disappearing as tabs
+	// open/close) shifts the logical viewport: the viewport top moves
+	// by the same delta, so the diff pass alone cannot rebase it.
+	// Force a full repaint, which recomputes logViewportTop from the
+	// new height and repaints every row.
+	topHeightChanged := wasInitialized && len(topFrame) != len(r.logTop)
+	full := !wasInitialized || len(r.logLines) == 0 || bottomShrunkAboveViewport || imageRepaint || topHeightChanged
 	if full {
 		firstRow := 0
 		if wasInitialized && imageRepaint {
 			// Do not replay the entire transcript into native scrollback on
 			// every editor keystroke while a thumbnail is visible.
-			firstRow = max(0, len(lines)-r.rows)
+			firstRow = max(0, len(lines)-viewRows)
 		}
 		writeFull(true, !wasInitialized, firstRow)
 		r.logInit = true
@@ -860,7 +901,7 @@ func (r *Renderer) DrawLog(chat, bottom []string, cursorBottomRow, cursorCol int
 			fullRepaint := false
 			if len(r.logLines) > len(lines) {
 				extra := len(r.logLines) - len(lines)
-				if extra >= r.rows {
+				if extra >= viewRows {
 					writeFull(true, false, 0)
 					fullRepaint = true
 				} else {
@@ -880,7 +921,7 @@ func (r *Renderer) DrawLog(chat, bottom []string, cursorBottomRow, cursorCol int
 			if !fullRepaint {
 				r.logHardwareRow = finalRow
 				r.logViewportTop = viewportTop
-				if minTop := r.logHardwareRow - r.rows + 1; minTop > r.logViewportTop {
+				if minTop := r.logHardwareRow - viewRows + 1; minTop > r.logViewportTop {
 					r.logViewportTop = minTop
 				}
 				if r.logViewportTop < 0 {
@@ -891,11 +932,43 @@ func (r *Renderer) DrawLog(chat, bottom []string, cursorBottomRow, cursorCol int
 	}
 
 	positionCursor()
+
+	// Repaint the pinned top band. Terminal scrolling (appended chat
+	// lines, or a cursor move that scrolls the viewport) pushes the
+	// band's rows out of the visible area, and the logical diff above
+	// never touches them because the band is not part of the logical
+	// buffer — so it is rewritten here on every non-idle frame, after
+	// the diff pass and after cursor placement, so it survives any
+	// scrolling either of them caused. The hardware cursor is then
+	// restored to the logical row the diff left it on, so the next
+	// frame's relative cursor moves stay correct. With no band this
+	// is a no-op.
+	if len(topFrame) > 0 {
+		w.WriteString(MoveTo(1, 1))
+		for idx, line := range topFrame {
+			if idx > 0 {
+				w.WriteString("\r\n")
+			}
+			w.WriteString("\x1b[0m")
+			w.WriteString(SeqClearLine)
+			w.WriteString(line)
+		}
+		screenRow := r.logHardwareRow - r.logViewportTop + len(topFrame)
+		if screenRow < 0 {
+			screenRow = 0
+		}
+		if screenRow > r.rows-1 {
+			screenRow = r.rows - 1
+		}
+		w.WriteString(MoveTo(screenRow+1, 1))
+	}
+
 	w.WriteString(SeqSynchronizedOff)
 	_, _ = io.WriteString(r.out, w.String())
 
 	r.logChat = append(r.logChat[:0], chatFrame...)
 	r.logBottom = append(r.logBottom[:0], bottomFrame...)
+	r.logTop = append(r.logTop[:0], topFrame...)
 	r.logLines = append(r.logLines[:0], lines...)
 	r.cursorRow = cursorBottomRow
 	r.cursorCol = cursorCol

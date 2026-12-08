@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -21,6 +20,7 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/patriceckhart/zot/internal/lookpath"
 	"github.com/patriceckhart/zot/packages/agent/tools"
 	"github.com/patriceckhart/zot/packages/provider"
 	"github.com/patriceckhart/zot/packages/tui"
@@ -783,7 +783,9 @@ func checkZotfileRequirements(zf zotfileLoaded, version string) error {
 	return nil
 }
 
-var execLookPath = exec.LookPath
+// Stat-based lookup (see internal/lookpath): os/exec.LookPath uses
+// faccessat2, which Android's seccomp policy blocks.
+var execLookPath = lookpath.LookPath
 
 func peelLeadingYes(args []string) (yes bool, rest []string) {
 	rest = args

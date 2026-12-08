@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/patriceckhart/zot/internal/lookpath"
 )
 
 var errClipboardImageCommandUnavailable = errors.New("clipboard image command is unavailable")
@@ -15,7 +17,7 @@ var errClipboardImageCommandUnavailable = errors.New("clipboard image command is
 // caps both streams. Clipboard utilities can be controlled by another process,
 // so neither their output size nor their run time is trusted.
 func runClipboardImageCommand(name string, maxOutput int, args ...string) ([]byte, error) {
-	path, err := exec.LookPath(name)
+	path, err := lookpath.LookPath(name)
 	if err != nil {
 		return nil, errClipboardImageCommandUnavailable
 	}

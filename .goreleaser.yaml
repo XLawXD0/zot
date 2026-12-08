@@ -21,13 +21,18 @@ builds:
     binary: zot
     env:
       - CGO_ENABLED=0
-    goos: [linux, darwin, windows]
+    goos: [linux, darwin, windows, android]
     goarch: [amd64, arm64]
     # Windows/arm64 is shipped by Go but rarely used — skip to keep the
     # release artifact list tidy.
     ignore:
       - goos: windows
         goarch: arm64
+      # Android is only shipped for arm64 (Termux phones). Go skips
+      # faccessat2 when GOOS=android, which is what makes the binary
+      # runnable under Android's seccomp policy.
+      - goos: android
+        goarch: amd64
     flags:
       - -trimpath
     ldflags:

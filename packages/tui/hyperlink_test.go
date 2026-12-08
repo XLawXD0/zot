@@ -34,7 +34,7 @@ func TestRendererPreservesHyperlink(t *testing.T) {
 		r := NewRenderer(&output)
 		r.Resize(24, 8)
 		if logMode {
-			r.DrawLog(nil, []string{link}, -1, 0)
+			r.DrawLog(nil, nil, []string{link}, -1, 0)
 		} else {
 			r.Draw([]string{link}, -1, 0)
 		}

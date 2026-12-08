@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/patriceckhart/zot/internal/lookpath"
 )
 
 // ClipboardCopySequence asks the terminal to copy text via OSC 52. Terminals
@@ -62,7 +64,7 @@ func writeClipboardTextCommands(ctx context.Context, text string, commands ...cl
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		path, err := exec.LookPath(candidate.name)
+		path, err := lookpath.LookPath(candidate.name)
 		if err != nil {
 			continue
 		}

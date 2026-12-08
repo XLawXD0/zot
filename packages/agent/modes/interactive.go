@@ -1360,10 +1360,10 @@ func (i *Interactive) buildChatLocked(cols int) []string {
 
 	// Startup information always precedes the conversation, even when it
 	// arrives after the first prompt. Runtime notes remain near the editor.
-	// The parallel-session strip sits between the banner and the
-	// timeline (only when more than one tab exists).
+	// The parallel-session strip is NOT part of the scrollable chat: it
+	// is rendered as a fixed top band by redraw() so it stays visible
+	// while the transcript scrolls.
 	head := i.startupBlockLocked(cols)
-	head = append(head, i.tabs.renderStripLocked(i.cfg.Theme, cols)...)
 	chat = append(head, chat...)
 
 	// Strip trailing blank rows so the chat content sits flush
@@ -1505,6 +1505,13 @@ func (i *Interactive) redraw() {
 	cols, rows := i.cfg.Terminal.Size()
 	i.reportExtPanelSizeLocked(cols, rows)
 	chat := i.cachedChatLocked(cols)
+
+	// The parallel-session strip is a fixed top band, rendered outside
+	// the scrollable chat buffer so it stays pinned at the top of the
+	// screen while the transcript grows or the user scrolls. It is nil
+	// with a single tab, which keeps the classic banner-only look.
+	// The caller holds i.mu, as renderStripLocked requires.
+	strip := i.tabs.renderStripLocked(i.cfg.Theme, cols)
 
 	// Dialogs (login or model picker) render between chat and the editor.
 	var dialog []string
@@ -1868,7 +1875,13 @@ func (i *Interactive) redraw() {
 			inputStartRow += len(previews)
 		}
 	}
-	chatRows := rows - len(bottom)
+	// The chat window is the terminal minus the bottom band minus the
+	// pinned strip, so the strip never covers a chat row: in history
+	// mode the window is exactly chatRows rows, and in log mode the
+	// renderer reserves the same rows for the band at the top of the
+	// viewport. With a single tab the strip is nil and this is
+	// unchanged from before.
+	chatRows := rows - len(bottom) - len(strip)
 	if chatRows < 1 {
 		chatRows = 1
 	}
@@ -2090,9 +2103,9 @@ func (i *Interactive) redraw() {
 		cursorCol = 0
 	}
 	if i.scrollOffset > 0 {
-		i.rend.DrawHistory(visibleChat, bottom, cursorRow, cursorCol)
+		i.rend.DrawHistory(strip, visibleChat, bottom, cursorRow, cursorCol)
 	} else {
-		i.rend.DrawLog(chat, bottom, cursorRow, cursorCol)
+		i.rend.DrawLog(strip, chat, bottom, cursorRow, cursorCol)
 	}
 }
 

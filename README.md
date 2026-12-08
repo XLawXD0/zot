@@ -40,7 +40,7 @@ Yet another coding agent harness, lightweight and written (vibe-slopped) in go.
 curl -fsSL https://raw.githubusercontent.com/XLawXD0/zot/main/install.sh | bash
 ```
 
-Detects your OS and architecture, downloads the latest release from this fork, verifies the SHA-256 against the release's `checksums.txt`, extracts the binary, and drops it in `/usr/local/bin`, `~/.local/bin`, or `~/bin`, whichever is writable first. Pass a version or prefix to pin:
+Detects your OS and architecture, downloads the latest release from this fork, verifies the SHA-256 against the release's `checksums.txt`, extracts the binary, and drops it in `/usr/local/bin`, `~/.local/bin`, or `~/bin`, whichever is writable first. On Termux (Android) it picks the android build instead — the linux build crashes there because Android's seccomp policy blocks the `faccessat2` syscall Go uses. Pass a version or prefix to pin:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/XLawXD0/zot/main/install.sh | bash -s -- v0.0.1 ~/bin
@@ -639,7 +639,7 @@ Shows previous sessions for the current working directory, newest first, with ti
 
 Switching sessions no longer stops the session you leave behind. Each session runs as its own tab with its own agent loop in the same process, so you can start a long task in one tab, switch to another, and keep working while the first one finishes.
 
-- **Strip tab.** Once a second tab exists, a strip appears under the banner and above the timeline: `[1] fix-login ● [2] terjemahan ○ [3] riset ✓`. The active tab is highlighted. Icons: animated spinner = working, `○` = idle, `✓` = done, `✗` = error.
+- **Strip tab.** Once a second tab exists, a strip is pinned to the top row of the screen and stays there while the transcript scrolls: `[1] fix-login ● [2] terjemahan ○ [3] riset ✓`. The active tab is highlighted. Icons: animated spinner = working, `○` = idle, `✓` = done, `✗` = error.
 - **Pindah tab.** `alt+1..9` (or `/tab <n>`) switches tabs. `/sessions` opens a tab for the picked session and shows each row's status icon; `/new` retargets the current tab at a fresh session (the old one stays reachable via `/sessions`).
 - **Latar tidak membajak.** Output from a background tab never appears in the foreground view — only its tab icon and activity change. When it finishes, the tab shows `✓` (or `✗` on error); switch back to read the reply. Prompts typed for a tab follow that tab when you switch away and back.
 - **Batas.** At most 3 tabs may work at the same time; a 4th turn is refused with a clear message instead of starting. Idle tabs cost almost nothing (their transcript stays in memory, bounded by the 100-message resume window). Each working tab holds its transcript plus one provider client, so memory grows linearly per working tab.
@@ -1833,4 +1833,3 @@ Downstream consumers can depend on individual packages:
 ## License
 
 MIT
-

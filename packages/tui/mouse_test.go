@@ -81,16 +81,16 @@ func TestRendererBottomScreenRow(t *testing.T) {
 	var out bytes.Buffer
 	r := NewRenderer(&out)
 	r.Resize(80, 10)
-	r.DrawLog([]string{"chat"}, []string{"status", "input"}, 1, 0)
+	r.DrawLog(nil, []string{"chat"}, []string{"status", "input"}, 1, 0)
 	if got := r.BottomScreenRow(1); got != 2 {
 		t.Fatalf("short log input row = %d, want 2", got)
 	}
-	r.DrawLog(make([]string, 20), []string{"status", "input"}, 1, 0)
+	r.DrawLog(nil, make([]string, 20), []string{"status", "input"}, 1, 0)
 	// DrawLog reserves a blank bottom margin below the input.
 	if got := r.BottomScreenRow(1); got != 8 {
 		t.Fatalf("scrolled input row = %d, want 8", got)
 	}
-	r.DrawHistory([]string{"chat"}, []string{"status", "input", "below"}, 1, 0)
+	r.DrawHistory(nil, []string{"chat"}, []string{"status", "input", "below"}, 1, 0)
 	if got := r.BottomScreenRow(1); got != 8 {
 		t.Fatalf("history input row = %d, want 8", got)
 	}

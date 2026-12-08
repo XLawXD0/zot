@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os/exec"
 	"time"
+
+	"github.com/patriceckhart/zot/internal/lookpath"
 )
 
 type clipboardTextCommand struct {
@@ -20,7 +22,7 @@ func readClipboardTextCommands(commands ...clipboardTextCommand) (string, bool, 
 	var lastErr error
 	found := false
 	for _, candidate := range commands {
-		path, err := exec.LookPath(candidate.name)
+		path, err := lookpath.LookPath(candidate.name)
 		if err != nil {
 			continue
 		}

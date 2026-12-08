@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/patriceckhart/zot/internal/lookpath"
 	"github.com/patriceckhart/zot/packages/core"
 	"github.com/patriceckhart/zot/packages/provider"
 )
@@ -342,7 +343,10 @@ type shellCommand struct {
 }
 
 func currentShell() shellCommand {
-	return resolveShell(runtime.GOOS, isExecutableFile, exec.LookPath)
+	// Stat-based lookup: os/exec.LookPath resolves via faccessat2,
+	// which Android's seccomp policy blocks — a linux-built binary
+	// dies with SIGSYS on Termux the first time it looks up bash.
+	return resolveShell(runtime.GOOS, isExecutableFile, lookpath.LookPath)
 }
 
 func resolveShell(goos string, executable func(string) bool, lookPath func(string) (string, error)) shellCommand {

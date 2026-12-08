@@ -94,10 +94,10 @@ func TestDrawLogImagePreviewRepaintAndRemoval(t *testing.T) {
 	r.Resize(80, 24)
 	bottom := []string{"\x1b_Gf=100;AAAA\x1b\\", "", "image - png", "editor"}
 	chat := append([]string{"old scrollback"}, make([]string, 40)...)
-	r.DrawLog(chat, bottom, 3, 2)
+	r.DrawLog(nil, chat, bottom, 3, 2)
 	out.Reset()
 	chat[len(chat)-1] = "changed chat"
-	r.DrawLog(chat, bottom, 3, 2)
+	r.DrawLog(nil, chat, bottom, 3, 2)
 	if strings.Contains(out.String(), "old scrollback") {
 		t.Fatal("thumbnail repaint replayed old transcript into scrollback")
 	}
@@ -105,12 +105,12 @@ func TestDrawLogImagePreviewRepaintAndRemoval(t *testing.T) {
 		t.Fatal("changed frame must replace graphics")
 	}
 	out.Reset()
-	r.DrawLog(chat, bottom, 3, 2)
+	r.DrawLog(nil, chat, bottom, 3, 2)
 	if out.Len() != 0 {
 		t.Fatal("idle thumbnail should not repaint")
 	}
 	out.Reset()
-	r.DrawLog(chat, []string{"editor"}, 0, 2)
+	r.DrawLog(nil, chat, []string{"editor"}, 0, 2)
 	if !strings.Contains(out.String(), SeqDeleteKittyImages) {
 		t.Fatal("removed preview must delete stale graphics")
 	}

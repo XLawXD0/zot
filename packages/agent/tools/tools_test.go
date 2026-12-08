@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/patriceckhart/zot/internal/lookpath"
 	"github.com/patriceckhart/zot/packages/provider"
 	"golang.org/x/image/bmp"
 	"golang.org/x/image/tiff"
@@ -436,6 +437,31 @@ func TestResolveShell(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResolveShellWithStatLookup(t *testing.T) {
+	// Termux simulation: /bin/bash does not exist, bash lives on PATH
+	// (e.g. $PREFIX/bin/bash). The lookup must find it without
+	// exec.LookPath, whose faccessat2 call Android's seccomp blocks.
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "bash"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+
+	noBinBash := func(path string) bool { return false }
+	got := resolveShell("linux", noBinBash, lookpath.LookPath)
+	if want := (shellCommand{path: filepath.Join(bin, "bash"), flag: "-c", isBash: true}); got != want {
+		t.Fatalf("resolveShell() = %+v, want %+v", got, want)
+	}
+
+	t.Run("falls back to POSIX sh when PATH has no bash", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		got := resolveShell("linux", noBinBash, lookpath.LookPath)
+		if want := (shellCommand{path: "/bin/sh", flag: "-c"}); got != want {
+			t.Fatalf("resolveShell() = %+v, want %+v", got, want)
+		}
+	})
 }
 
 func TestShellDescription(t *testing.T) {

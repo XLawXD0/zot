@@ -78,6 +78,15 @@ case "$uname_m" in
   *) die "unsupported arch: $uname_m" ;;
 esac
 
+# Termux reports Linux from uname, but Android's seccomp policy blocks
+# faccessat2, which Go's linux binaries use — they die with SIGSYS.
+# Use the android build there instead (Go skips faccessat2 when
+# GOOS=android). TERMUX_VERSION is set in Termux shells; $PREFIX
+# lives under /data/data/com.termux on Termux.
+if [ -n "${TERMUX_VERSION:-}" ] || [ "${PREFIX#/data/data/com.termux/}" != "$PREFIX" ]; then
+  OS=android
+fi
+
 # ---- resolve version ----
 
 if [ "$VERSION" = "latest" ]; then

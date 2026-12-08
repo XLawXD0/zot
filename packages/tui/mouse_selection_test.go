@@ -25,7 +25,7 @@ func TestMouseSelectionVisibleText(t *testing.T) {
 			r := NewRenderer(&out)
 			r.SetTheme(Dark)
 			r.Resize(20, 10)
-			r.DrawLog([]string{"\x1b[31mhello\x1b[0m   ", "world", "a界e\u0308b"}, []string{"input"}, 0, 0)
+			r.DrawLog(nil, []string{"\x1b[31mhello\x1b[0m   ", "world", "a界e\u0308b"}, []string{"input"}, 0, 0)
 			r.BeginMouseSelection(tc.start.row, tc.start.col)
 			out.Reset()
 			r.DragMouseSelection(tc.end.row, tc.end.col)
@@ -55,10 +55,10 @@ func TestMouseSelectionFreezesStreamingAndResumes(t *testing.T) {
 	var out bytes.Buffer
 	r := NewRenderer(&out)
 	r.Resize(20, 5)
-	r.DrawLog([]string{"before"}, []string{"input"}, 0, 0)
+	r.DrawLog(nil, []string{"before"}, []string{"input"}, 0, 0)
 	r.BeginMouseSelection(0, 0)
 	out.Reset()
-	r.DrawLog([]string{"replacement", "new output"}, []string{"input"}, 0, 0)
+	r.DrawLog(nil, []string{"replacement", "new output"}, []string{"input"}, 0, 0)
 	if out.Len() != 0 {
 		t.Fatal("streaming moved the selection snapshot")
 	}
@@ -67,13 +67,13 @@ func TestMouseSelectionFreezesStreamingAndResumes(t *testing.T) {
 		t.Fatalf("selection = %q, dragged = %v", text, dragged)
 	}
 	out.Reset()
-	r.DrawLog([]string{"replacement", "new output"}, []string{"input"}, 0, 0)
+	r.DrawLog(nil, []string{"replacement", "new output"}, []string{"input"}, 0, 0)
 	if out.Len() != 0 || !r.MouseSelectionActive() {
 		t.Fatal("redraw removed the persistent selection")
 	}
 	r.ClearMouseSelection()
 	out.Reset()
-	r.DrawLog([]string{"replacement", "new output"}, []string{"input"}, 0, 0)
+	r.DrawLog(nil, []string{"replacement", "new output"}, []string{"input"}, 0, 0)
 	if !strings.Contains(out.String(), "new output") {
 		t.Fatal("streaming did not resume after clearing selection")
 	}
@@ -83,7 +83,7 @@ func TestMouseSelectionHistoryAndResize(t *testing.T) {
 	var out bytes.Buffer
 	r := NewRenderer(&out)
 	r.Resize(20, 5)
-	r.DrawHistory([]string{"history"}, []string{"input"}, 0, 0)
+	r.DrawHistory(nil, []string{"history"}, []string{"input"}, 0, 0)
 	r.BeginMouseSelection(3, 0)
 	text, _ := r.EndMouseSelection(3, 7)
 	if text != "history" {
