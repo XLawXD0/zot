@@ -2,6 +2,9 @@ package modes
 
 import (
 	"context"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -306,5 +309,182 @@ func TestParallelTabCapRefusesFourthTurn(t *testing.T) {
 	}
 	if !strings.Contains(iv.statusErr, "3 sesi") {
 		t.Fatalf("statusErr = %q, want the cap message", iv.statusErr)
+	}
+}
+
+// TestSameSessionPath checks the session identity comparison: the
+// same file reached through different spellings (symlink, ./, ..)
+// is one session, different files are not, and empty paths never
+// match (an empty tab path must not claim a session).
+func TestSameSessionPath(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real.jsonl")
+	if err := os.WriteFile(real, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.jsonl")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, "other.jsonl")
+	if err := os.WriteFile(other, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if !SameSessionPath(real, real) {
+		t.Error("identical paths should match")
+	}
+	if !SameSessionPath(real, link) || !SameSessionPath(link, real) {
+		t.Error("symlink spelling should match the real path")
+	}
+	if !SameSessionPath(filepath.Join(dir, ".", "real.jsonl"), real) {
+		t.Error("./ spelling should match")
+	}
+	if !SameSessionPath(filepath.Join(dir, "sub", "..", "real.jsonl"), real) {
+		t.Error("../ spelling should match")
+	}
+	if SameSessionPath(real, other) {
+		t.Error("different files should not match")
+	}
+	if SameSessionPath("", real) || SameSessionPath(real, "") || SameSessionPath("", "") {
+		t.Error("empty paths should never match")
+	}
+	// Missing files still compare by cleaned spelling.
+	if !SameSessionPath(filepath.Join(dir, "gone.jsonl"), filepath.Join(dir, ".", "gone.jsonl")) {
+		t.Error("missing files should compare by cleaned spelling")
+	}
+}
+
+// TestTabByPathLockedNormalizesPaths is the regression test for the
+// "session is already open in another writer" report: the tab
+// registry stored one spelling of a session file while the picker
+// passed another, so the raw string comparison missed a tab that
+// already owned the session and the open was retried into the lock.
+func TestTabByPathLockedNormalizesPaths(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real.jsonl")
+	if err := os.WriteFile(real, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.jsonl")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(dir, "other.jsonl")
+	if err := os.WriteFile(other, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ag := core.NewAgent(nil, "test", "", nil)
+	tabs := newParallelTabs(ag, link, "sesi")
+	if got := tabs.tabByPathLocked(real); got == nil {
+		t.Fatal("tabByPathLocked(real) = nil, want the tab owning the symlinked path")
+	}
+	if got := tabs.tabByPathLocked(other); got != nil {
+		t.Fatalf("tabByPathLocked(other) = %v, want nil", got)
+	}
+	if got := tabs.tabByPathLocked(""); got != nil {
+		t.Fatalf("tabByPathLocked(\"\") = %v, want nil", got)
+	}
+}
+
+// TestApplySessionSelectionSwitchesToTabOnSpellingDifference checks
+// the synchronous path: picking a session whose tab is stored under
+// a different spelling switches to that tab instead of opening it.
+func TestApplySessionSelectionSwitchesToTabOnSpellingDifference(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real.jsonl")
+	if err := os.WriteFile(real, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.jsonl")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+
+	ag := core.NewAgent(nil, "test", "", nil)
+	iv := NewInteractive(InteractiveConfig{
+		Agent: ag,
+		// Required by the selection guard; the early tab hit below
+		// never calls it.
+		NewParallelAgent: func(path string) (*core.Agent, error) { return ag, nil },
+	})
+	iv.tabs.tabs[0].path = link
+
+	iv.applySessionSelection(real)
+
+	iv.mu.Lock()
+	defer iv.mu.Unlock()
+	if iv.statusErr != "" {
+		t.Fatalf("statusErr = %q, want empty", iv.statusErr)
+	}
+	if !strings.Contains(iv.statusOK, "resumed session:") {
+		t.Fatalf("statusOK = %q, want resumed session", iv.statusOK)
+	}
+	if len(iv.tabs.tabs) != 1 {
+		t.Fatalf("want 1 tab, got %d", len(iv.tabs.tabs))
+	}
+}
+
+// TestApplySessionSelectionFallsBackToOpenTab is the end-to-end
+// regression for the reported bug: the tab registry has no path for
+// the live session (stale/empty tab path), so the picker misses it
+// and the open fails with ErrSessionInUse — the writer is this TUI
+// itself. The selection must fall back to the live tab instead of
+// surfacing the lock error, and repair the tab path.
+func TestApplySessionSelectionFallsBackToOpenTab(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real.jsonl")
+	if err := os.WriteFile(real, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.jsonl")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+
+	ag := core.NewAgent(nil, "test", "", nil)
+	iv := NewInteractive(InteractiveConfig{
+		Agent: ag,
+		NewParallelAgent: func(path string) (*core.Agent, error) {
+			return nil, fmt.Errorf("open session: %w", core.ErrSessionInUse)
+		},
+	})
+	// Live session is the real file; the tab registry lost its path.
+	iv.cfg.CurrentSessionPath = func() string { return real }
+	iv.tabs.tabs[0].path = ""
+
+	iv.applySessionSelection(link)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		iv.mu.Lock()
+		// The synchronous "resuming session: ..." status is only a
+		// placeholder; wait for the goroutine to settle on the
+		// fallback status or an error.
+		settled := strings.Contains(iv.statusOK, "already open:") || iv.statusErr != ""
+		statusOK, statusErr := iv.statusOK, iv.statusErr
+		nTabs := len(iv.tabs.tabs)
+		tabPath := iv.tabs.tabs[0].path
+		iv.mu.Unlock()
+		if settled {
+			if statusErr != "" {
+				t.Fatalf("statusErr = %q, want empty (fallback to open tab)", statusErr)
+			}
+			if !strings.Contains(statusOK, "already open:") {
+				t.Fatalf("statusOK = %q, want already open", statusOK)
+			}
+			if nTabs != 1 {
+				t.Fatalf("want 1 tab, got %d", nTabs)
+			}
+			if tabPath != link {
+				t.Fatalf("tab path = %q, want repaired to %q", tabPath, link)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("session selection did not settle")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

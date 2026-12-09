@@ -1235,7 +1235,7 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 	// hands its messages to the agent. Used by the /sessions picker.
 	loadSession := func(path string) error {
 		persistMu.Lock()
-		alreadyCurrent := sess != nil && sess.Path == path
+		alreadyCurrent := sess != nil && modes.SameSessionPath(sess.Path, path)
 		persistMu.Unlock()
 		if alreadyCurrent {
 			return nil

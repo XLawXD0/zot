@@ -19,6 +19,7 @@ package modes
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -128,13 +129,40 @@ func (t *parallelTabs) activeTabLocked() *parallelTab {
 	return t.tabs[t.active]
 }
 
+// SameSessionPath reports whether two session file paths name the same
+// transcript. Paths are compared after cleaning and best-effort
+// symlink resolution: the tab registry stores the path as opened,
+// while the session lock layer resolves symlinks before flocking, so
+// comparing raw spellings can make one open session look like two
+// different files. A path that cannot be resolved (for example a
+// session that no longer exists on disk) still compares by its
+// cleaned spelling. Empty paths never match.
+func SameSessionPath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	na := normalizeSessionPath(a)
+	nb := normalizeSessionPath(b)
+	return na != "" && na == nb
+}
+
+// normalizeSessionPath cleans p and resolves symlinks when the file
+// exists. Resolution failures keep the cleaned path.
+func normalizeSessionPath(p string) string {
+	p = filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	return p
+}
+
 // tabByPathLocked finds the tab owning the session file at path.
 func (t *parallelTabs) tabByPathLocked(path string) *parallelTab {
 	if t == nil || path == "" {
 		return nil
 	}
 	for _, tab := range t.tabs {
-		if tab.path != "" && tab.path == path {
+		if tab.path != "" && SameSessionPath(tab.path, path) {
 			return tab
 		}
 	}

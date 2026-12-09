@@ -3,6 +3,7 @@ package modes
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -6077,6 +6078,46 @@ func (i *Interactive) applySessionSelection(path string) {
 			defer i.mu.Unlock()
 			i.sessionLoading = false
 			if err != nil {
+				// The session is already open in another writer. That
+				// writer is usually this TUI: the tab lookup above
+				// compares path spellings, so it can miss a tab that
+				// already owns the session (stale or empty tab path).
+				// Re-check with normalized paths and against the live
+				// session, and switch to that tab instead of
+				// surfacing the lock error.
+				if errors.Is(err, core.ErrSessionInUse) {
+					if tab := i.tabs.tabByPathLocked(path); tab != nil {
+						i.attachTabLocked(tab)
+						i.resetCompactionCountsLocked()
+						i.awaitingInitialUserMessage = false
+						i.view.ForgetShellCWD()
+						i.statusOK = "already open: " + tab.name
+						i.statusErr = ""
+						i.parkedTurn = 0
+						i.parkedTotal = 0
+						i.invalidate()
+						return
+					}
+					if i.cfg.CurrentSessionPath != nil {
+						if live := i.cfg.CurrentSessionPath(); live != "" && SameSessionPath(live, path) {
+							if tab := i.tabs.activeTabLocked(); tab != nil {
+								// Repair the registry so later picks
+								// find this tab directly.
+								tab.path = path
+								i.attachTabLocked(tab)
+								i.resetCompactionCountsLocked()
+								i.awaitingInitialUserMessage = false
+								i.view.ForgetShellCWD()
+								i.statusOK = "already open: " + tab.name
+								i.statusErr = ""
+								i.parkedTurn = 0
+								i.parkedTotal = 0
+								i.invalidate()
+								return
+							}
+						}
+					}
+				}
 				i.statusErr = err.Error()
 				i.statusOK = ""
 				i.invalidate()
