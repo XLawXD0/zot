@@ -47,6 +47,7 @@ var slashCatalog = []slashCommand{
 	{Name: "/llama", Desc: "manage llama.cpp router models"},
 	{Name: "/sessions", Desc: "resume a previous session for this directory"},
 	{Name: "/tab", Desc: "switch to a parallel session tab by number (or alt+1..9)"},
+	{Name: "/rename", Desc: "rename the current session tab"},
 	{Name: "/new", Desc: "start a fresh session in this directory"},
 	{Name: "/session", Desc: "manage the current session"},
 	{Name: "/jump", Desc: "scroll the chat to a previous turn (or /jump <text>)"},

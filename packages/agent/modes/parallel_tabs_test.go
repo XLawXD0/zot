@@ -634,23 +634,36 @@ func TestSwitchToTabNumberCreatesFreshTab(t *testing.T) {
 	}
 	iv.mu.Unlock()
 
-	// /tab 4: beyond the fresh-tab slots, refused with a message.
+	// /tab 4: no tab cap — a fresh tab opens in any free slot.
 	iv.switchToTabNumber(4)
 	iv.mu.Lock()
-	if len(iv.tabs.tabs) != 3 {
+	if len(iv.tabs.tabs) != 4 || iv.tabs.tabByNumberLocked(4) == nil {
 		iv.mu.Unlock()
-		t.Fatalf("refused /tab 4 should not add a tab, got %d", len(iv.tabs.tabs))
+		t.Fatalf("want 4 tabs with slot 4 filled, got %d", len(iv.tabs.tabs))
 	}
-	if !strings.Contains(iv.statusErr, "slot tab baru hanya 1–3") {
+	if !strings.Contains(iv.statusOK, "tab baru:") {
 		iv.mu.Unlock()
-		t.Fatalf("statusErr = %q, want the slot-range message", iv.statusErr)
+		t.Fatalf("statusOK = %q, want a fresh-tab message", iv.statusOK)
+	}
+	if calls != 3 {
+		iv.mu.Unlock()
+		t.Fatalf("NewParallelAgent calls = %d, want 3", calls)
+	}
+	iv.mu.Unlock()
+
+	// /tab 100: slots are unbounded, not just 1-9.
+	iv.switchToTabNumber(100)
+	iv.mu.Lock()
+	if len(iv.tabs.tabs) != 5 || iv.tabs.tabByNumberLocked(100) == nil {
+		iv.mu.Unlock()
+		t.Fatalf("want 5 tabs with slot 100 filled, got %d", len(iv.tabs.tabs))
 	}
 	iv.mu.Unlock()
 
 	// /tab 0: usage error, no new tab.
 	iv.switchToTabNumber(0)
 	iv.mu.Lock()
-	if len(iv.tabs.tabs) != 3 {
+	if len(iv.tabs.tabs) != 5 {
 		iv.mu.Unlock()
 		t.Fatalf("refused /tab 0 should not add a tab, got %d", len(iv.tabs.tabs))
 	}
@@ -659,30 +672,133 @@ func TestSwitchToTabNumberCreatesFreshTab(t *testing.T) {
 		t.Fatalf("statusErr = %q, want the usage message", iv.statusErr)
 	}
 	iv.mu.Unlock()
+}
 
-	// Cap branch: slots 1, 2 and 4 taken, so /tab 3 has nowhere to
-	// go and must not even attempt a build.
-	iv2 := NewInteractive(InteractiveConfig{
-		Agent:            agent1,
-		CWD:              dir,
-		SessionsRoot:     dir,
-		NewSession:       func(string, string) error { return nil },
-		NewParallelAgent: stub,
+// TestLookupTabNamePrefersFirstUserText checks the strip name order:
+// a session title wins, otherwise the first prompt the user typed
+// wins over the auto-generated alias, which is only a fallback for
+// sessions with no prompt yet.
+func TestLookupTabNamePrefersFirstUserText(t *testing.T) {
+	dir := t.TempDir()
+	sess, err := core.NewSession(dir, dir, "test", "test", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.AppendMessage(provider.Message{Role: provider.RoleUser, Content: []provider.Content{provider.TextBlock{Text: "jelaskan linux dong"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := lookupTabName(dir, dir, sess.Path, nil); got != "jelaskan linux dong" {
+		t.Fatalf("lookupTabName = %q, want the first user prompt, not the auto alias", got)
+	}
+	if err := core.RenameSession(sess.Path, "Linux 101"); err != nil {
+		t.Fatal(err)
+	}
+	if got := lookupTabName(dir, dir, sess.Path, nil); got != "Linux 101" {
+		t.Fatalf("lookupTabName after rename = %q, want the title", got)
+	}
+}
+
+// TestRefreshTabNameLockedUsesFirstPrompt checks the post-turn refresh:
+// a tab still showing its auto alias takes the first user prompt,
+// while a renamed (titled) tab keeps its name.
+func TestRefreshTabNameLockedUsesFirstPrompt(t *testing.T) {
+	dir := t.TempDir()
+	ag := core.NewAgent(nil, "test", "", nil)
+	ag.SetMessages([]provider.Message{{Role: provider.RoleUser, Content: []provider.Content{provider.TextBlock{Text: "cara pilih distro"}}}})
+	tabs := newParallelTabs(ag, "", "sesi baru")
+	tab := tabs.tabs[0]
+	tab.name = "[steady-finch]"
+	tabs.refreshTabNameLocked(dir, dir, tab)
+	if tab.name != "cara pilih distro" {
+		t.Fatalf("refreshed name = %q, want the first user prompt", tab.name)
+	}
+
+	sess, err := core.NewSession(dir, dir, "test", "test", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.AppendMessage(provider.Message{Role: provider.RoleUser, Content: []provider.Content{provider.TextBlock{Text: "apa itu linux"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := core.RenameSession(sess.Path, "Distro"); err != nil {
+		t.Fatal(err)
+	}
+	titled := &parallelTab{name: "Distro", path: sess.Path, agent: ag}
+	tabs.refreshTabNameLocked(dir, dir, titled)
+	if titled.name != "Distro" {
+		t.Fatalf("titled tab name = %q, want the rename to survive the refresh", titled.name)
+	}
+}
+
+// TestRenameCommandRenamesCurrentTab checks /rename: the title is
+// stored in the session file and the strip shows it right away;
+// a missing title is a usage error, and a tab with no saved
+// session file yet reports that instead of failing on an empty path.
+func TestRenameCommandRenamesCurrentTab(t *testing.T) {
+	dir := t.TempDir()
+	sess, err := core.NewSession(dir, dir, "test", "test", "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.AppendMessage(provider.Message{Role: provider.RoleUser, Content: []provider.Content{provider.TextBlock{Text: "apa itu linux"}}}); err != nil {
+		t.Fatal(err)
+	}
+	agent1 := core.NewAgent(nil, "test", "", nil)
+	iv := NewInteractive(InteractiveConfig{
+		Agent:        agent1,
+		CWD:          dir,
+		SessionsRoot: dir,
+		NewSession:   func(string, string) error { return nil },
 	})
+	iv.mu.Lock()
+	iv.tabs.tabs[0].path = sess.Path
+	iv.mu.Unlock()
+	if done := iv.runSlash(context.Background(), "/rename   Linux 101  "); done {
+		t.Fatal("/rename should not exit the TUI")
+	}
+	iv.mu.Lock()
+	name := iv.tabs.tabs[0].name
+	statusOK := iv.statusOK
+	iv.mu.Unlock()
+	if name != "Linux 101" {
+		t.Fatalf("tab name = %q, want the new title", name)
+	}
+	if !strings.Contains(statusOK, "sesi:") {
+		t.Fatalf("statusOK = %q, want a rename confirmation", statusOK)
+	}
+	found := false
+	for _, s := range core.DescribeSessions(dir, dir) {
+		if s.Path != sess.Path {
+			continue
+		}
+		found = true
+		if s.Title != "Linux 101" {
+			t.Fatalf("stored title = %q, want it persisted in the session file", s.Title)
+		}
+	}
+	if !found {
+		t.Fatal("renamed session not found by DescribeSessions")
+	}
+
+	iv.runSlash(context.Background(), "/rename   ")
+	iv.mu.Lock()
+	statusErr := iv.statusErr
+	iv.mu.Unlock()
+	if !strings.Contains(statusErr, "usage: /rename") {
+		t.Fatalf("statusErr = %q, want the usage message", statusErr)
+	}
+
+	iv2 := NewInteractive(InteractiveConfig{
+		Agent:        agent1,
+		CWD:          dir,
+		SessionsRoot: dir,
+		NewSession:   func(string, string) error { return nil },
+	})
+	iv2.runSlash(context.Background(), "/rename coba")
 	iv2.mu.Lock()
-	iv2.tabs.addTabLocked(&parallelTab{num: 2, name: "dua", agent: agent1})
-	iv2.tabs.addTabLocked(&parallelTab{num: 4, name: "empat", agent: agent1})
+	statusErr2 := iv2.statusErr
 	iv2.mu.Unlock()
-	iv2.switchToTabNumber(3)
-	iv2.mu.Lock()
-	defer iv2.mu.Unlock()
-	if len(iv2.tabs.tabs) != 3 {
-		t.Fatalf("refused /tab 3 should not add a tab, got %d", len(iv2.tabs.tabs))
-	}
-	if !strings.Contains(iv2.statusErr, "sudah ada 3 tab") {
-		t.Fatalf("statusErr = %q, want the cap message", iv2.statusErr)
-	}
-	if calls != 2 {
-		t.Fatalf("NewParallelAgent calls = %d, want 2 (cap refusal builds nothing)", calls)
+	if !strings.Contains(statusErr2, "belum ada sesi") {
+		t.Fatalf("statusErr = %q, want the no-file message", statusErr2)
 	}
 }

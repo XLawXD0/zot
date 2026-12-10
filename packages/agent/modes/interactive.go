@@ -5214,7 +5214,7 @@ func (i *Interactive) runSlash(ctx context.Context, cmd string) (done bool) {
 	case "/tab":
 		// Switch to a parallel session tab by number: /tab 2.
 		// Alt+1..9 is the same action from the keyboard. An empty
-		// slot (1-3) opens a fresh tab there instead of no-oping.
+		// slot opens a fresh tab there instead of no-oping.
 		n := 0
 		if len(parts) >= 2 {
 			n, _ = strconv.Atoi(parts[1])
@@ -5227,6 +5227,12 @@ func (i *Interactive) runSlash(ctx context.Context, cmd string) (done bool) {
 			break
 		}
 		i.switchToTabNumber(n)
+	case "/rename":
+		// Rename the current session tab: /rename <nama baru>.
+		// The title is stored in the session file, so it survives
+		// restarts; the picker rename ('r' in /sessions) writes
+		// the same field.
+		i.runRenameCommand(cmd)
 	case "/jump":
 		i.openJumpDialog(parts[1:])
 	case "/btw":
@@ -5948,11 +5954,9 @@ func (i *Interactive) switchToTab(idx int) {
 // Unlike switchToTab it never fails silently: a slot that cannot
 // be opened explains itself in the status line.
 //
-// Slots are sparse — tab 3 can exist without tab 2 — and fresh
-// tabs only take slots 1..maxTabSlots, with at most maxTabSlots
-// tabs created this way. Switching to a tab that already exists
-// works for any number, including tabs resumed from /sessions
-// beyond the slots.
+// Slots are sparse — tab 3 can exist without tab 2 — and there
+// is no limit on how many tabs can be opened: a fresh tab takes
+// any free slot number.
 //
 // The agent for a fresh tab is built outside the mutex (like
 // applySessionSelection does): building reads the live agent
@@ -5984,20 +5988,6 @@ func (i *Interactive) switchToTabNumber(n int) {
 		i.invalidate()
 		return
 	}
-	if n > maxTabSlots {
-		i.statusErr = fmt.Sprintf("tab %d belum ada — slot tab baru hanya 1–%d", n, maxTabSlots)
-		i.statusOK = ""
-		i.mu.Unlock()
-		i.invalidate()
-		return
-	}
-	if len(i.tabs.tabs) >= maxTabSlots {
-		i.statusErr = fmt.Sprintf("tab %d belum ada — sudah ada %d tab", n, maxTabSlots)
-		i.statusOK = ""
-		i.mu.Unlock()
-		i.invalidate()
-		return
-	}
 	if i.cfg.NewParallelAgent == nil {
 		i.statusErr = "tidak bisa buat tab baru di build ini"
 		i.statusOK = ""
@@ -6023,18 +6013,12 @@ func (i *Interactive) switchToTabNumber(n int) {
 		i.invalidate()
 		return
 	}
-	// A tab may have taken this slot (or the cap) while the agent
+	// A tab may have taken this slot while the agent
 	// was being built — switch to it instead of duplicating.
 	if tab := i.tabs.tabByNumberLocked(n); tab != nil {
 		i.attachTabLocked(tab)
 		i.statusOK = "sesi: " + tab.name
 		i.statusErr = ""
-		i.invalidate()
-		return
-	}
-	if len(i.tabs.tabs) >= maxTabSlots {
-		i.statusErr = fmt.Sprintf("tab %d belum ada — sudah ada %d tab", n, maxTabSlots)
-		i.statusOK = ""
 		i.invalidate()
 		return
 	}
@@ -6054,6 +6038,61 @@ func (i *Interactive) switchToTabNumber(n int) {
 	i.parkedTurn = 0
 	i.parkedTotal = 0
 	agent.SetServiceTier(provider.ServiceTierAuto)
+	i.invalidate()
+}
+
+// runRenameCommand implements /rename <nama baru> for the current
+// tab. The title is appended to the session file by
+// core.RenameSession (safe for the live session) and the strip
+// shows it right away. A tab with no saved session file yet —
+// e.g. a fresh tab before its first prompt — reports that instead
+// of failing on an empty path.
+func (i *Interactive) runRenameCommand(cmd string) {
+	parts := strings.Fields(cmd)
+	title := ""
+	if len(parts) > 0 {
+		title = strings.TrimSpace(strings.TrimPrefix(cmd, parts[0]))
+	}
+	if title == "" {
+		i.mu.Lock()
+		i.statusErr = "usage: /rename <nama baru> — rename the current session"
+		i.statusOK = ""
+		i.mu.Unlock()
+		i.invalidate()
+		return
+	}
+	i.mu.Lock()
+	tab := i.tabs.activeTabLocked()
+	path := ""
+	if tab != nil {
+		path = tab.path
+		if path == "" && i.cfg.CurrentSessionPath != nil {
+			path = i.cfg.CurrentSessionPath()
+			tab.path = path
+		}
+	}
+	i.mu.Unlock()
+	if tab == nil || path == "" {
+		i.mu.Lock()
+		i.statusErr = "belum ada sesi tersimpan untuk dinamai"
+		i.statusOK = ""
+		i.mu.Unlock()
+		i.invalidate()
+		return
+	}
+	if err := core.RenameSession(path, title); err != nil {
+		i.mu.Lock()
+		i.statusErr = "rename gagal: " + err.Error()
+		i.statusOK = ""
+		i.mu.Unlock()
+		i.invalidate()
+		return
+	}
+	i.mu.Lock()
+	tab.name = lookupTabName(i.sessionsRoot(), i.cfg.CWD, path, tab.agent)
+	i.statusOK = "sesi: " + tab.name
+	i.statusErr = ""
+	i.mu.Unlock()
 	i.invalidate()
 }
 
@@ -7091,7 +7130,7 @@ func (i *Interactive) startTurnRun(parent context.Context, prompt string, images
 		default:
 			if turnTab != nil {
 				i.tabs.markDoneLocked(turnTab, lastAssistantSummary(turnAgent, 120))
-				i.tabs.refreshTabNameLocked(turnTab)
+				i.tabs.refreshTabNameLocked(i.sessionsRoot(), i.cfg.CWD, turnTab)
 			}
 		}
 		if !isActive {

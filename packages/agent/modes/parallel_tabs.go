@@ -41,12 +41,6 @@ import (
 // there is no config plumbing for it today.
 const maxParallelWorkingSessions = 3
 
-// maxTabSlots bounds the slot numbers a fresh tab may take when
-// /tab or Alt+digit opens one (slots 1..maxTabSlots). Switching to
-// a tab that already exists works for any number, including tabs
-// resumed from /sessions beyond the slots.
-const maxTabSlots = 3
-
 // tabStatus is the lifecycle state shown in the tab strip and the
 // /sessions picker.
 type tabStatus int
@@ -450,9 +444,12 @@ func (t *parallelTabs) stripKeyLocked() string {
 const tabNameMaxRunes = 24
 
 // lookupTabName resolves a session's display name from its file
-// (title, alias, then first user prompt), falling back to the live
+// (title, first user prompt, then alias), falling back to the live
 // agent transcript and finally to "sesi baru". Only called when a
-// tab is created or renamed, never per frame.
+// tab is created or renamed, never per frame. The alias is the
+// session's stable id, not its display name: a tab shows what the
+// user actually asked first, and only falls back to [alias] when
+// the session has no first prompt yet.
 func lookupTabName(root, cwd, path string, agent *core.Agent) string {
 	if path != "" {
 		for _, s := range core.DescribeSessions(root, cwd) {
@@ -462,11 +459,11 @@ func lookupTabName(root, cwd, path string, agent *core.Agent) string {
 			if name := strings.TrimSpace(s.Title); name != "" {
 				return truncateTabName(name)
 			}
-			if name := strings.TrimSpace(s.Alias); name != "" {
-				return truncateTabName("[" + name + "]")
-			}
 			if name := strings.TrimSpace(s.FirstUserText); name != "" {
 				return truncateTabName(name)
+			}
+			if name := strings.TrimSpace(s.Alias); name != "" {
+				return truncateTabName("[" + name + "]")
 			}
 		}
 	}
@@ -484,12 +481,21 @@ func lookupTabName(root, cwd, path string, agent *core.Agent) string {
 }
 
 // refreshTabNameLocked re-derives a tab's name from its live
-// transcript when the tab still carries the placeholder (e.g. a
-// fresh /new session after its first prompt). Renames are applied
-// by the caller, not here.
-func (t *parallelTabs) refreshTabNameLocked(tab *parallelTab) {
-	if tab == nil || tab.name != "sesi baru" || tab.agent == nil {
+// transcript after a turn, unless the session has an explicit
+// title: a renamed tab keeps its name. A tab still showing the
+// auto alias (or the "sesi baru" placeholder) takes the first
+// user prompt instead, so the strip shows what the user actually
+// asked. Renames are applied by the caller, not here.
+func (t *parallelTabs) refreshTabNameLocked(root, cwd string, tab *parallelTab) {
+	if tab == nil || tab.agent == nil {
 		return
+	}
+	if tab.path != "" {
+		for _, s := range core.DescribeSessions(root, cwd) {
+			if s.Path == tab.path && strings.TrimSpace(s.Title) != "" {
+				return
+			}
+		}
 	}
 	for _, m := range tab.agent.Messages() {
 		if m.Role != provider.RoleUser {
