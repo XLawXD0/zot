@@ -286,12 +286,16 @@ type InteractiveConfig struct {
 	// path, with its own per-message persistence hook, for running a
 	// turn in a background tab. The returned agent's transcript is
 	// loaded from the session file (trimmed resume window, like
-	// LoadSession). When nil, session switches fall back to the
+	// LoadSession). It also returns the session file path the agent
+	// is bound to, which is path itself except when path is empty:
+	// an empty path creates a fresh session file (so a new tab
+	// opened by /tab has a file to resume from) and returns its
+	// path. When nil, session switches fall back to the
 	// legacy LoadSession path: the shared agent swaps transcripts
 	// and parallel turns are not available (an in-flight turn is
 	// disturbed by the swap, as before). Wired by the CLI; embedders
 	// that don't wire it keep single-agent behaviour.
-	NewParallelAgent func(path string) (*core.Agent, error)
+	NewParallelAgent func(path string) (*core.Agent, string, error)
 
 	// LoadSession swaps the current session for the one at path. The
 	// callback returns the new agent message slice so the TUI can invalidate.
@@ -1509,9 +1513,9 @@ func (i *Interactive) redraw() {
 
 	// The parallel-session strip is a fixed top band, rendered outside
 	// the scrollable chat buffer so it stays pinned at the top of the
-	// screen while the transcript grows or the user scrolls. It is nil
-	// with a single tab, which keeps the classic banner-only look.
-	// The caller holds i.mu, as renderStripLocked requires.
+	// screen while the transcript grows or the user scrolls. It
+	// always renders, even for a single tab, so the tab count stays
+	// visible. The caller holds i.mu, as renderStripLocked requires.
 	strip := i.tabs.renderStripLocked(i.cfg.Theme, cols)
 
 	// Dialogs (login or model picker) render between chat and the editor.
@@ -2845,9 +2849,10 @@ func (i *Interactive) handleKey(ctx context.Context, k tui.Key) (done bool) {
 	// Ctrl+1..9 model shortcuts above). Alt+digit arrives as an
 	// ESC-prefixed rune on most terminals; terminals that emit a
 	// composed Unicode character for Option+digit won't trigger it,
-	// so /tab <n> exists as the fallback.
+	// so /tab <n> exists as the fallback. An empty slot opens a
+	// fresh tab there instead of no-oping.
 	if slot := tabShortcutSlot(k); slot > 0 {
-		i.switchToTab(slot - 1)
+		i.switchToTabNumber(slot)
 		return false
 	}
 
@@ -5208,7 +5213,8 @@ func (i *Interactive) runSlash(ctx context.Context, cmd string) (done bool) {
 		i.sessionDialog.Open(i.sessionsRoot(), i.cfg.CWD)
 	case "/tab":
 		// Switch to a parallel session tab by number: /tab 2.
-		// Alt+1..9 is the same action from the keyboard.
+		// Alt+1..9 is the same action from the keyboard. An empty
+		// slot (1-3) opens a fresh tab there instead of no-oping.
 		n := 0
 		if len(parts) >= 2 {
 			n, _ = strconv.Atoi(parts[1])
@@ -5220,7 +5226,7 @@ func (i *Interactive) runSlash(ctx context.Context, cmd string) (done bool) {
 			i.mu.Unlock()
 			break
 		}
-		i.switchToTab(n - 1)
+		i.switchToTabNumber(n)
 	case "/jump":
 		i.openJumpDialog(parts[1:])
 	case "/btw":
@@ -5937,6 +5943,120 @@ func (i *Interactive) switchToTab(idx int) {
 	i.invalidate()
 }
 
+// switchToTabNumber moves the foreground to the tab in slot n
+// (1-based), creating a fresh tab there when the slot is empty.
+// Unlike switchToTab it never fails silently: a slot that cannot
+// be opened explains itself in the status line.
+//
+// Slots are sparse — tab 3 can exist without tab 2 — and fresh
+// tabs only take slots 1..maxTabSlots, with at most maxTabSlots
+// tabs created this way. Switching to a tab that already exists
+// works for any number, including tabs resumed from /sessions
+// beyond the slots.
+//
+// The agent for a fresh tab is built outside the mutex (like
+// applySessionSelection does): building reads the live agent
+// through Agent(), which takes the same mutex, so building under
+// the lock would deadlock. The slot is re-checked under the lock
+// before attaching, so a tab opened concurrently from /sessions
+// wins and the just-built agent is dropped — its empty session
+// file stays on disk, reachable from /sessions like any other
+// session.
+func (i *Interactive) switchToTabNumber(n int) {
+	if n < 1 {
+		i.mu.Lock()
+		i.statusErr = "usage: /tab <n> — switch to session tab n"
+		i.statusOK = ""
+		i.mu.Unlock()
+		i.invalidate()
+		return
+	}
+	i.mu.Lock()
+	if i.tabs == nil {
+		i.mu.Unlock()
+		return
+	}
+	if tab := i.tabs.tabByNumberLocked(n); tab != nil {
+		i.attachTabLocked(tab)
+		i.statusOK = "sesi: " + tab.name
+		i.statusErr = ""
+		i.mu.Unlock()
+		i.invalidate()
+		return
+	}
+	if n > maxTabSlots {
+		i.statusErr = fmt.Sprintf("tab %d belum ada — slot tab baru hanya 1–%d", n, maxTabSlots)
+		i.statusOK = ""
+		i.mu.Unlock()
+		i.invalidate()
+		return
+	}
+	if len(i.tabs.tabs) >= maxTabSlots {
+		i.statusErr = fmt.Sprintf("tab %d belum ada — sudah ada %d tab", n, maxTabSlots)
+		i.statusOK = ""
+		i.mu.Unlock()
+		i.invalidate()
+		return
+	}
+	if i.cfg.NewParallelAgent == nil {
+		i.statusErr = "tidak bisa buat tab baru di build ini"
+		i.statusOK = ""
+		i.mu.Unlock()
+		i.invalidate()
+		return
+	}
+	if i.cfg.NewSession == nil {
+		i.statusErr = "sessions are disabled by --no-session"
+		i.statusOK = ""
+		i.mu.Unlock()
+		i.invalidate()
+		return
+	}
+	i.mu.Unlock()
+
+	agent, sessionPath, err := i.cfg.NewParallelAgent("")
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if err != nil {
+		i.statusErr = "buat tab baru: " + err.Error()
+		i.statusOK = ""
+		i.invalidate()
+		return
+	}
+	// A tab may have taken this slot (or the cap) while the agent
+	// was being built — switch to it instead of duplicating.
+	if tab := i.tabs.tabByNumberLocked(n); tab != nil {
+		i.attachTabLocked(tab)
+		i.statusOK = "sesi: " + tab.name
+		i.statusErr = ""
+		i.invalidate()
+		return
+	}
+	if len(i.tabs.tabs) >= maxTabSlots {
+		i.statusErr = fmt.Sprintf("tab %d belum ada — sudah ada %d tab", n, maxTabSlots)
+		i.statusOK = ""
+		i.invalidate()
+		return
+	}
+	tab := &parallelTab{
+		num:   n,
+		name:  lookupTabName(i.sessionsRoot(), i.cfg.CWD, sessionPath, agent),
+		path:  sessionPath,
+		agent: agent,
+	}
+	i.tabs.addTabLocked(tab)
+	i.attachTabLocked(tab)
+	i.resetCompactionCountsLocked()
+	i.awaitingInitialUserMessage = false
+	i.view.ForgetShellCWD()
+	i.statusOK = "tab baru: " + tab.name
+	i.statusErr = ""
+	i.parkedTurn = 0
+	i.parkedTotal = 0
+	agent.SetServiceTier(provider.ServiceTierAuto)
+	i.invalidate()
+}
+
 // attachTabLocked swaps the foreground onto tab: the tab's agent
 // becomes i.agent, its transcript becomes the view, and the busy /
 // cancel state follows the tab (a working tab hands over its cancel
@@ -6073,7 +6193,7 @@ func (i *Interactive) applySessionSelection(path string) {
 		// the tab can run its own turns without disturbing the
 		// session left behind.
 		if i.cfg.NewParallelAgent != nil {
-			agent, err := i.cfg.NewParallelAgent(path)
+			agent, _, err := i.cfg.NewParallelAgent(path)
 			i.mu.Lock()
 			defer i.mu.Unlock()
 			i.sessionLoading = false

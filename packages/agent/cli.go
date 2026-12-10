@@ -1299,18 +1299,32 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 	// swarm scoping, and shell environment stay with the foreground
 	// session; background tabs share the working directory and tool
 	// sandbox with it.
-	newParallelAgent := func(path string) (*core.Agent, error) {
+	newParallelAgent := func(path string) (*core.Agent, string, error) {
 		if liveInteractiveAgent(iv, ag) == nil {
-			return nil, fmt.Errorf("no agent running; log in first")
+			return nil, "", fmt.Errorf("no agent running; log in first")
 		}
-		newSess, msgs, err := core.OpenSession(path)
-		if err != nil {
-			return nil, err
+		var newSess *core.Session
+		var msgs []provider.Message
+		if path == "" {
+			// A fresh tab: create a session file first. It stays
+			// open in newSess — Close would delete an empty fresh
+			// file — and the agent below is bound to it.
+			var err error
+			newSess, err = core.NewSession(agentSessionsRoot(ZotHome(), args), r.CWD, r.Provider, r.Model, version)
+			if err != nil {
+				return nil, "", err
+			}
+		} else {
+			var err error
+			newSess, msgs, err = core.OpenSession(path)
+			if err != nil {
+				return nil, "", err
+			}
 		}
 		a, _, _, err := buildAgent()
 		if err != nil {
 			_ = newSess.Close()
-			return nil, err
+			return nil, "", err
 		}
 		// Re-point persistence at the new session. buildAgent wired
 		// the hooks to the live session; a background agent writing
@@ -1334,14 +1348,14 @@ func runInteractive(ctx context.Context, args Args, version string) error {
 		msgs = trimMessagesForResume(msgs, 100)
 		a.SetMessages(msgs)
 		bindAgentSession(a, newSess)
-		if cum, last, uerr := core.SessionUsageDetail(path); uerr == nil {
+		if cum, last, uerr := core.SessionUsageDetail(newSess.Path); uerr == nil {
 			a.SeedCost(cum)
 			a.SeedLastTurnUsage(last)
 		}
 		parallelSessionsMu.Lock()
 		parallelSessions = append(parallelSessions, newSess)
 		parallelSessionsMu.Unlock()
-		return a, nil
+		return a, newSess.Path, nil
 	}
 
 	var newSession func(providerName, model string) error

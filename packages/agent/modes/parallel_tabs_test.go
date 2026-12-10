@@ -58,10 +58,33 @@ func TestParallelTabStripRender(t *testing.T) {
 		t.Errorf("narrow strip wider than cols: %d runes in %q", w, narrow[0])
 	}
 
-	// A single tab renders nothing — the classic banner-only look.
+	// A single tab still renders its strip, so the tab count stays
+	// visible instead of hiding behind the banner-only look.
 	single := newParallelTabs(ag, "/s/1", "satu")
-	if got := single.renderStripLocked(th, 120); got != nil {
-		t.Errorf("single tab should render no strip, got %q", got)
+	singleLines := single.renderStripLocked(th, 120)
+	if len(singleLines) != 2 {
+		t.Fatalf("single tab: want 2 strip lines, got %d: %q", len(singleLines), singleLines)
+	}
+	if !strings.Contains(stripPlain(singleLines[0]), "[1] satu ○") {
+		t.Errorf("single strip = %q, want it to contain %q", stripPlain(singleLines[0]), "[1] satu ○")
+	}
+
+	// Sparse slots render by number: tabs 1 and 3 show no tab 2.
+	sparse := &parallelTabs{}
+	sparse.addTabLocked(&parallelTab{num: 3, name: "tiga", path: "/s/3", agent: ag, status: tabIdle})
+	sparse.addTabLocked(&parallelTab{num: 1, name: "satu", path: "/s/1", agent: ag, status: tabIdle})
+	sparseLines := sparse.renderStripLocked(th, 120)
+	if len(sparseLines) != 2 {
+		t.Fatalf("sparse strip: want 2 lines, got %d: %q", len(sparseLines), sparseLines)
+	}
+	sparsePlain := stripPlain(sparseLines[0])
+	for _, want := range []string{"[1] satu ○", "[3] tiga ○"} {
+		if !strings.Contains(sparsePlain, want) {
+			t.Errorf("sparse strip %q should contain %q", sparsePlain, want)
+		}
+	}
+	if strings.Contains(sparsePlain, "[2]") {
+		t.Errorf("sparse strip %q should not contain a tab 2", sparsePlain)
 	}
 }
 
@@ -171,8 +194,8 @@ func TestParallelTabSwitchKeepsBackgroundTurnRunning(t *testing.T) {
 	iv := NewInteractive(InteractiveConfig{
 		Agent:        agent1,
 		PromptDriver: driver,
-		NewParallelAgent: func(path string) (*core.Agent, error) {
-			return agent2, nil
+		NewParallelAgent: func(path string) (*core.Agent, string, error) {
+			return agent2, path, nil
 		},
 	})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -407,7 +430,7 @@ func TestApplySessionSelectionSwitchesToTabOnSpellingDifference(t *testing.T) {
 		Agent: ag,
 		// Required by the selection guard; the early tab hit below
 		// never calls it.
-		NewParallelAgent: func(path string) (*core.Agent, error) { return ag, nil },
+		NewParallelAgent: func(path string) (*core.Agent, string, error) { return ag, path, nil },
 	})
 	iv.tabs.tabs[0].path = link
 
@@ -446,8 +469,8 @@ func TestApplySessionSelectionFallsBackToOpenTab(t *testing.T) {
 	ag := core.NewAgent(nil, "test", "", nil)
 	iv := NewInteractive(InteractiveConfig{
 		Agent: ag,
-		NewParallelAgent: func(path string) (*core.Agent, error) {
-			return nil, fmt.Errorf("open session: %w", core.ErrSessionInUse)
+		NewParallelAgent: func(path string) (*core.Agent, string, error) {
+			return nil, "", fmt.Errorf("open session: %w", core.ErrSessionInUse)
 		},
 	})
 	// Live session is the real file; the tab registry lost its path.
@@ -486,5 +509,180 @@ func TestApplySessionSelectionFallsBackToOpenTab(t *testing.T) {
 			t.Fatal("session selection did not settle")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestTabSlotNumbersSparse checks sparse slot numbering: tabs 1 and 3
+// can exist without a tab 2, addTabLocked keeps the slice sorted by
+// number, a numberless tab takes the lowest free slot, and inserting
+// keeps the foreground tab (not just its index).
+func TestTabSlotNumbersSparse(t *testing.T) {
+	ag := core.NewAgent(nil, "test", "", nil)
+	tabs := newParallelTabs(ag, "/s/1", "satu")
+	if got := tabs.tabs[0].num; got != 1 {
+		t.Fatalf("first tab num = %d, want 1", got)
+	}
+	three := &parallelTab{num: 3, name: "tiga", path: "/s/3", agent: ag}
+	tabs.addTabLocked(three)
+	if got := tabs.tabByNumberLocked(2); got != nil {
+		t.Fatalf("tabByNumberLocked(2) = %v, want nil (slot stays empty)", got)
+	}
+	if got := tabs.lowestFreeNumberLocked(); got != 2 {
+		t.Fatalf("lowestFreeNumberLocked = %d, want 2", got)
+	}
+	if got := tabs.tabByNumberLocked(3); got != three {
+		t.Fatalf("tabByNumberLocked(3) did not find the tab")
+	}
+	// Make tab 3 active, then fill the gap: the foreground tab must
+	// stay tab 3 even though its slice index shifts.
+	tabs.setActiveLocked(three)
+	two := &parallelTab{name: "dua", path: "/s/2", agent: ag}
+	at := tabs.addTabLocked(two)
+	if two.num != 2 {
+		t.Fatalf("numberless tab num = %d, want lowest free 2", two.num)
+	}
+	if at != 1 {
+		t.Fatalf("addTabLocked index = %d, want 1 (sorted between 1 and 3)", at)
+	}
+	if got := tabs.activeTabLocked(); got != three {
+		t.Fatalf("active tab = %v, want tab 3 after the insert", got)
+	}
+	nums := []int{tabs.tabs[0].num, tabs.tabs[1].num, tabs.tabs[2].num}
+	if nums[0] != 1 || nums[1] != 2 || nums[2] != 3 {
+		t.Fatalf("tab order = %v, want [1 2 3]", nums)
+	}
+}
+
+// TestSwitchToTabNumberCreatesFreshTab checks /tab (and Alt+digit)
+// opening a fresh tab in an empty slot: /tab 3 with one tab creates
+// slot 3 without a slot 2, switching to an existing slot builds
+// nothing new, and slots beyond 1-3 are refused with a message
+// instead of no-oping.
+func TestSwitchToTabNumberCreatesFreshTab(t *testing.T) {
+	dir := t.TempDir()
+	agent1 := core.NewAgent(nil, "test", "", nil)
+	agent2 := core.NewAgent(nil, "test", "", nil)
+	calls := 0
+	stub := func(path string) (*core.Agent, string, error) {
+		calls++
+		if path != "" {
+			t.Errorf("fresh tab should be built with an empty path, got %q", path)
+		}
+		return agent2, filepath.Join(dir, "fresh.jsonl"), nil
+	}
+	iv := NewInteractive(InteractiveConfig{
+		Agent:            agent1,
+		CWD:              dir,
+		SessionsRoot:     dir,
+		NewSession:       func(string, string) error { return nil },
+		NewParallelAgent: stub,
+	})
+
+	// /tab 3 with one tab: slot 3 is created, slot 2 stays empty.
+	iv.switchToTabNumber(3)
+	iv.mu.Lock()
+	if len(iv.tabs.tabs) != 2 {
+		iv.mu.Unlock()
+		t.Fatalf("want 2 tabs, got %d", len(iv.tabs.tabs))
+	}
+	if iv.tabs.tabByNumberLocked(2) != nil {
+		iv.mu.Unlock()
+		t.Fatal("slot 2 should stay empty after /tab 3")
+	}
+	tab3 := iv.tabs.tabByNumberLocked(3)
+	if tab3 == nil {
+		iv.mu.Unlock()
+		t.Fatal("slot 3 should exist after /tab 3")
+	}
+	if tab3.path != filepath.Join(dir, "fresh.jsonl") {
+		iv.mu.Unlock()
+		t.Fatalf("tab 3 path = %q, want the fresh session path", tab3.path)
+	}
+	if iv.agent != agent2 {
+		iv.mu.Unlock()
+		t.Fatal("foreground agent should be the fresh tab's agent")
+	}
+	if !strings.Contains(iv.statusOK, "tab baru:") {
+		iv.mu.Unlock()
+		t.Fatalf("statusOK = %q, want a fresh-tab message", iv.statusOK)
+	}
+	if calls != 1 {
+		iv.mu.Unlock()
+		t.Fatalf("NewParallelAgent calls = %d, want 1", calls)
+	}
+	iv.mu.Unlock()
+
+	// /tab 3 again: switches, builds nothing new.
+	iv.switchToTabNumber(3)
+	iv.mu.Lock()
+	if len(iv.tabs.tabs) != 2 || calls != 1 {
+		iv.mu.Unlock()
+		t.Fatalf("re-switching should not build a tab (tabs=%d calls=%d)", len(iv.tabs.tabs), calls)
+	}
+	if !strings.Contains(iv.statusOK, "sesi:") {
+		iv.mu.Unlock()
+		t.Fatalf("statusOK = %q, want a switch message", iv.statusOK)
+	}
+	iv.mu.Unlock()
+
+	// /tab 2: fills the gap.
+	iv.switchToTabNumber(2)
+	iv.mu.Lock()
+	if len(iv.tabs.tabs) != 3 || iv.tabs.tabByNumberLocked(2) == nil {
+		iv.mu.Unlock()
+		t.Fatalf("want 3 tabs with slot 2 filled, got %d", len(iv.tabs.tabs))
+	}
+	iv.mu.Unlock()
+
+	// /tab 4: beyond the fresh-tab slots, refused with a message.
+	iv.switchToTabNumber(4)
+	iv.mu.Lock()
+	if len(iv.tabs.tabs) != 3 {
+		iv.mu.Unlock()
+		t.Fatalf("refused /tab 4 should not add a tab, got %d", len(iv.tabs.tabs))
+	}
+	if !strings.Contains(iv.statusErr, "slot tab baru hanya 1–3") {
+		iv.mu.Unlock()
+		t.Fatalf("statusErr = %q, want the slot-range message", iv.statusErr)
+	}
+	iv.mu.Unlock()
+
+	// /tab 0: usage error, no new tab.
+	iv.switchToTabNumber(0)
+	iv.mu.Lock()
+	if len(iv.tabs.tabs) != 3 {
+		iv.mu.Unlock()
+		t.Fatalf("refused /tab 0 should not add a tab, got %d", len(iv.tabs.tabs))
+	}
+	if !strings.Contains(iv.statusErr, "usage: /tab") {
+		iv.mu.Unlock()
+		t.Fatalf("statusErr = %q, want the usage message", iv.statusErr)
+	}
+	iv.mu.Unlock()
+
+	// Cap branch: slots 1, 2 and 4 taken, so /tab 3 has nowhere to
+	// go and must not even attempt a build.
+	iv2 := NewInteractive(InteractiveConfig{
+		Agent:            agent1,
+		CWD:              dir,
+		SessionsRoot:     dir,
+		NewSession:       func(string, string) error { return nil },
+		NewParallelAgent: stub,
+	})
+	iv2.mu.Lock()
+	iv2.tabs.addTabLocked(&parallelTab{num: 2, name: "dua", agent: agent1})
+	iv2.tabs.addTabLocked(&parallelTab{num: 4, name: "empat", agent: agent1})
+	iv2.mu.Unlock()
+	iv2.switchToTabNumber(3)
+	iv2.mu.Lock()
+	defer iv2.mu.Unlock()
+	if len(iv2.tabs.tabs) != 3 {
+		t.Fatalf("refused /tab 3 should not add a tab, got %d", len(iv2.tabs.tabs))
+	}
+	if !strings.Contains(iv2.statusErr, "sudah ada 3 tab") {
+		t.Fatalf("statusErr = %q, want the cap message", iv2.statusErr)
+	}
+	if calls != 2 {
+		t.Fatalf("NewParallelAgent calls = %d, want 2 (cap refusal builds nothing)", calls)
 	}
 }

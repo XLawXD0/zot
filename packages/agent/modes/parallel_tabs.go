@@ -41,6 +41,12 @@ import (
 // there is no config plumbing for it today.
 const maxParallelWorkingSessions = 3
 
+// maxTabSlots bounds the slot numbers a fresh tab may take when
+// /tab or Alt+digit opens one (slots 1..maxTabSlots). Switching to
+// a tab that already exists works for any number, including tabs
+// resumed from /sessions beyond the slots.
+const maxTabSlots = 3
+
 // tabStatus is the lifecycle state shown in the tab strip and the
 // /sessions picker.
 type tabStatus int
@@ -69,6 +75,11 @@ func (s tabStatus) icon() string {
 
 // parallelTab is one session in the tab strip.
 type parallelTab struct {
+	// num is the slot number shown in the strip and addressed by
+	// Alt+digit / /tab. Slots are sparse: a tab opened as slot 3
+	// does not force a slot 2 to exist. Always >= 1 once the tab
+	// is registered (addTabLocked assigns one when missing).
+	num int
 	// name is the display name: session title, alias, or first user
 	// prompt, truncated to tabNameMaxRunes. Never empty.
 	name string
@@ -103,8 +114,10 @@ type parallelTab struct {
 	queued []queuedPrompt
 }
 
-// parallelTabs is the ordered tab registry. Tabs are numbered from 1
-// in creation order; the number is the Alt+digit / /tab target.
+// parallelTabs is the ordered tab registry. Tabs carry a sparse slot
+// number (num, 1-based) shown in the strip and addressed by Alt+digit
+// / /tab; the slice itself stays sorted by that number. A slot may
+// stay empty — tabs 1 and 3 can exist without a tab 2.
 type parallelTabs struct {
 	tabs    []*parallelTab
 	active  int
@@ -116,7 +129,7 @@ func newParallelTabs(agent *core.Agent, path, name string) *parallelTabs {
 	if name == "" {
 		name = "sesi baru"
 	}
-	t.tabs = []*parallelTab{{name: name, path: path, agent: agent, status: tabIdle}}
+	t.tabs = []*parallelTab{{num: 1, name: name, path: path, agent: agent, status: tabIdle}}
 	return t
 }
 
@@ -169,10 +182,61 @@ func (t *parallelTabs) tabByPathLocked(path string) *parallelTab {
 	return nil
 }
 
-// addTabLocked appends a tab and returns its index.
+// tabByNumberLocked finds the tab in slot n, or nil when the slot
+// is empty. Slot numbers are sparse, so this is a scan, not an
+// index into the slice.
+func (t *parallelTabs) tabByNumberLocked(n int) *parallelTab {
+	if t == nil || n < 1 {
+		return nil
+	}
+	for _, tab := range t.tabs {
+		if tab.num == n {
+			return tab
+		}
+	}
+	return nil
+}
+
+// lowestFreeNumberLocked returns the smallest slot number not in
+// use (1, 2, 3, ...), for tabs resumed from /sessions that arrive
+// without a requested slot. It never returns 0.
+func (t *parallelTabs) lowestFreeNumberLocked() int {
+	for n := 1; ; n++ {
+		if t.tabByNumberLocked(n) == nil {
+			return n
+		}
+	}
+}
+
+// addTabLocked inserts a tab keeping the slice sorted by slot
+// number, and returns its index. A tab without a number (num == 0,
+// e.g. resumed from /sessions) takes the lowest free slot. The
+// foreground tab survives the insert: its slice index may shift,
+// so the active tab is re-resolved by pointer afterwards.
 func (t *parallelTabs) addTabLocked(tab *parallelTab) int {
-	t.tabs = append(t.tabs, tab)
-	return len(t.tabs) - 1
+	if tab.num < 1 {
+		tab.num = t.lowestFreeNumberLocked()
+	}
+	active := t.activeTabLocked()
+	at := len(t.tabs)
+	for idx, cand := range t.tabs {
+		if cand.num > tab.num {
+			at = idx
+			break
+		}
+	}
+	t.tabs = append(t.tabs, nil)
+	copy(t.tabs[at+1:], t.tabs[at:])
+	t.tabs[at] = tab
+	if active != nil {
+		for idx, cand := range t.tabs {
+			if cand == active {
+				t.active = idx
+				break
+			}
+		}
+	}
+	return at
 }
 
 // setActiveLocked makes tab the foreground tab. The caller must have
@@ -314,11 +378,12 @@ func (t *parallelTabs) frame(th tui.Theme, tab *parallelTab) string {
 }
 
 // renderStripLocked renders the tab strip: one line, one segment per
-// tab ("[1] fix-login ●"), the active tab in the accent color.
-// Returns nil while there is only one tab, so a single session keeps
-// the classic banner-only look. The caller holds i.mu.
+// tab ("[1] fix-login ●"), the active tab in the accent color. The
+// strip always renders, even for a single tab, so the user can always
+// see how many tabs exist and which slot is active. The caller holds
+// i.mu.
 func (t *parallelTabs) renderStripLocked(th tui.Theme, cols int) []string {
-	if t == nil || len(t.tabs) <= 1 || cols < 12 {
+	if t == nil || len(t.tabs) == 0 || cols < 12 {
 		return nil
 	}
 	var sb strings.Builder
@@ -330,7 +395,7 @@ func (t *parallelTabs) renderStripLocked(th tui.Theme, cols int) []string {
 		if tab.status == tabWorking {
 			icon = t.frame(th, tab)
 		}
-		seg := fmt.Sprintf("[%d] %s %s", idx+1, tab.name, icon)
+		seg := fmt.Sprintf("[%d] %s %s", tab.num, tab.name, icon)
 		if idx == t.active {
 			seg = th.FG256(th.Accent, seg)
 		} else {
@@ -366,9 +431,9 @@ func stripPlain(s string) string {
 }
 
 // stripKeyLocked encodes the strip's visible state for the chat
-// render cache: any tab change (name, status, activity, active tab)
-// must invalidate the cache, and a working tab must disable it
-// entirely (the spinner animates every tick).
+// render cache: any tab change (number, name, status, activity,
+// active tab) must invalidate the cache, and a working tab must
+// disable it entirely (the spinner animates every tick).
 func (t *parallelTabs) stripKeyLocked() string {
 	if t == nil {
 		return ""
@@ -376,7 +441,7 @@ func (t *parallelTabs) stripKeyLocked() string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "active=%d;", t.active)
 	for _, tab := range t.tabs {
-		fmt.Fprintf(&sb, "%s|%d|%s|%s;", tab.name, tab.status, tab.activity, tab.summary)
+		fmt.Fprintf(&sb, "%d|%s|%d|%s|%s;", tab.num, tab.name, tab.status, tab.activity, tab.summary)
 	}
 	return sb.String()
 }
