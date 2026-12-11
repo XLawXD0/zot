@@ -110,6 +110,7 @@ While editing:
 - Thread `context.Context` through blocking work and honor cancellation.
 - Avoid time-based synchronization in tests. Prefer channels, explicit hooks, or polling with a deadline.
 - Use `t.TempDir()` and `t.Setenv()` for isolated tests. Restore package globals in cleanup.
+- Close sessions opened in tests (`defer sess.Close()`): on Windows, `TempDir` cleanup fails if a session file is still open.
 - Do not perform opportunistic refactors outside the requested change.
 
 If intentional behavior appears removable or requirements conflict materially, ask the user before proceeding.
