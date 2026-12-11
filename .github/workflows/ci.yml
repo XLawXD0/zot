@@ -5,7 +5,10 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-
+  # Manual runs from the Actions tab. A push event can occasionally be
+  # lost (CI never started for 471ef20); without this there is no way
+  # to start CI by hand.
+  workflow_dispatch:
 # Cancel in-progress runs when a new commit lands on the same branch /
 # pr, so we don't waste minutes on stale SHAs.
 concurrency:
