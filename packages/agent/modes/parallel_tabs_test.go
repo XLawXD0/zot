@@ -684,6 +684,7 @@ func TestLookupTabNamePrefersFirstUserText(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer sess.Close() // release the session file handle so TempDir cleanup can remove it on Windows
 	if err := sess.AppendMessage(provider.Message{Role: provider.RoleUser, Content: []provider.Content{provider.TextBlock{Text: "jelaskan linux dong"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -717,6 +718,7 @@ func TestRefreshTabNameLockedUsesFirstPrompt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer sess.Close() // release the session file handle so TempDir cleanup can remove it on Windows
 	if err := sess.AppendMessage(provider.Message{Role: provider.RoleUser, Content: []provider.Content{provider.TextBlock{Text: "apa itu linux"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -740,6 +742,7 @@ func TestRenameCommandRenamesCurrentTab(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer sess.Close() // release the session file handle so TempDir cleanup can remove it on Windows
 	if err := sess.AppendMessage(provider.Message{Role: provider.RoleUser, Content: []provider.Content{provider.TextBlock{Text: "apa itu linux"}}}); err != nil {
 		t.Fatal(err)
 	}
