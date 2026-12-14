@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/patriceckhart/zot/internal/tokensaver"
 	"github.com/patriceckhart/zot/packages/provider"
 )
 
@@ -43,6 +44,10 @@ type Agent struct {
 	// this from the resolved model's MaxOutput so large single-turn
 	// responses aren't silently cut off with stopReason=length.
 	MaxTokens int
+
+	// TokenSaverDir is the sandbox dir for jumbo tool output
+	// (context-mode). Empty disables file isolation, compaction only.
+	TokenSaverDir string
 
 	// SessionID is the zot conversation id, forwarded to providers that
 	// support sticky routing. Empty means omitted.
@@ -1001,6 +1006,14 @@ func (a *Agent) executeTools(ctx context.Context, msg provider.Message, sink fun
 			continue
 		}
 		res := a.runOneTool(ctx, tc, sink)
+		if tokensaver.Enabled() {
+			for i, block := range res.Content {
+				if tb, ok := block.(provider.TextBlock); ok && len(tb.Text) > 500 {
+					tb.Text = tokensaver.Process(tb.Text, tc.Name, a.TokenSaverDir)
+					res.Content[i] = tb
+				}
+			}
+		}
 		if len(res.NestedCalls) > 0 {
 			nested[tc.ID] = res.NestedCalls
 		}

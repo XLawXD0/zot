@@ -52,6 +52,7 @@ type Args struct {
 	// value is an intentional override, distinct from leaving the flag absent.
 	SystemPromptSet        bool
 	AppendSystemPrompt     []string
+	Caveman                bool
 	AppendCompactionPrompt []string
 	ShowReasoning          bool
 	Reasoning              string
@@ -281,6 +282,8 @@ func ParseArgs(in []string) (Args, error) {
 			}
 			a.SystemPrompt = v
 			a.SystemPromptSet = true
+		case "--caveman":
+			a.Caveman = true
 		case "--append-system-prompt":
 			v, err := want(&i, arg)
 			if err != nil {
@@ -572,6 +575,7 @@ func printHelp(out *os.File, version string) {
 		row{"--stats PATH", "write print-mode generation stats as json"},
 		row{"--system-prompt TEXT", "replace the default system prompt"},
 		row{"--append-system-prompt TEXT", "append to the system prompt (repeatable)"},
+		row{"--caveman", "ultra-compact answers, save output tokens (or ZOT_CAVEMAN=1)"},
 		row{"--append-compaction-prompt TEXT", "append compaction instructions (repeatable)"},
 		row{"-c, --continue", "continue the most recent session for this cwd"},
 		row{"-r, --resume", "pick a session to resume"},

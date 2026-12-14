@@ -30,11 +30,13 @@ type rule struct {
 // Load reads the .gitignore at the root directory. A missing or
 // unreadable file yields an empty matcher that ignores nothing.
 func Load(root string) *Gitignore {
-	data, err := os.ReadFile(filepath.Join(root, ".gitignore"))
-	if err != nil {
-		return &Gitignore{}
+	var parts []string
+	for _, name := range []string{".gitignore", ".zotignore"} {
+		if data, err := os.ReadFile(filepath.Join(root, name)); err == nil {
+			parts = append(parts, string(data))
+		}
 	}
-	return Parse(string(data))
+	return Parse(strings.Join(parts, "\n"))
 }
 
 // Stack tracks the chain of .gitignore files from a walk's root down to

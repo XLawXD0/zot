@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	zotdocs "github.com/patriceckhart/zot"
+	"github.com/patriceckhart/zot/internal/tokensaver"
 	"github.com/patriceckhart/zot/packages/agent/codemode"
 	"github.com/patriceckhart/zot/packages/agent/extensions"
 	"github.com/patriceckhart/zot/packages/agent/skills"
@@ -862,6 +863,9 @@ func resolve(ctx context.Context, args Args, requireCred, inferenceOnly bool) (R
 		contextFiles = loadAgentsContext(args.CWD, ZotHome())
 	}
 	append_ := append([]string(nil), args.AppendSystemPrompt...)
+	if args.Caveman || tokensaver.CavemanEnabled() {
+		append_ = append(append_, tokensaver.CavemanPrompt)
+	}
 	if agentsAddendum := formatAgentsContext(contextFiles); agentsAddendum != "" {
 		append_ = append(append_, agentsAddendum)
 	}
@@ -1268,6 +1272,7 @@ func (r Resolved) NewAgent() *core.Agent {
 	a.CompactionPrompt = r.CompactionPrompt
 	a.CompactionInstructions = r.CompactionInstructions
 	a.CompactionMode = r.CompactionMode
+	a.TokenSaverDir = filepath.Join(os.TempDir(), "zot-token-saver")
 	if hasOpenRouterServerTools(r.ToolRegistry) {
 		a.MaxToolCalls = openRouterServerToolCallLimit()
 	}
