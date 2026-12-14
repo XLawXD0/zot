@@ -6,14 +6,14 @@
 <br>
 <p align="center">
   <a href="LICENSE"><img alt="license" src="https://img.shields.io/badge/license-MIT-blue"></a>
-  <img alt="Go 1.25.5+" src="https://img.shields.io/badge/Go-1.25.5+-00ADD8?logo=go&logoColor=white">
+  <img alt="Go 1.26+" src="https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white">
   <img alt="30+ providers" src="https://img.shields.io/badge/providers-30+-34E2EA">
 </p>
 <p align="center">
   <a href="https://www.zot.sh">zot.sh</a>
 </p>
 
-> **Fork note:** this is a fork of [patriceckhart/zot](https://github.com/patriceckhart/zot) with a much more capable Telegram bot: live per-tool-call progress, a full in-bot command menu (`/menu`), model/session switching from Telegram, custom-provider setup from the bot itself, and daemon control from the TUI (`/tgbot`). It also adds a WhatsApp bot (`/wabot`, linked-device via whatsmeow). Update checks, changelogs, and `zot update` all point at this fork's releases, not upstream's. Everything else works as upstream.
+> **Fork note:** this is a fork of [patriceckhart/zot](https://github.com/patriceckhart/zot) with a much more capable Telegram bot: live per-tool-call progress, a full in-bot command menu (`/menu`), model/session switching from Telegram, custom-provider setup from the bot itself, and daemon control from the TUI (`/tgbot`). It also adds a WhatsApp bot (`/wabot`, linked-device via whatsmeow), parallel session tabs (named from your first prompt, `/rename`, no tab limit), and token-saving features (caveman mode, tool-output compaction, context-mode, `.zotignore`; see [Token saver](#token-saver)). Update checks, changelogs, and `zot update` all point at this fork's releases, not upstream's. Everything else works as upstream.
 
 ## What is it?
 
@@ -22,7 +22,9 @@ Yet another coding agent harness, lightweight and written (vibe-slopped) in go.
 - one static binary.
 - built-in providers for Anthropic, OpenAI/Codex/Responses, Kimi, DeepSeek, Google Gemini/Vertex, GitHub Copilot, Bedrock, Azure OpenAI, OpenRouter, Yolo-Auto, Groq, Cerebras, xAI, Together, Hugging Face, Mistral, Moonshot, Z.AI, Xiaomi, MiniMax, Fireworks, Vercel AI Gateway, OpenCode, Cloudflare AI, and Ollama/local models.
 - built-in tools (read, write, edit, bash, glob).
-- three run modes (interactive tui, print, json).
+- run modes for every surface: interactive TUI, print, stream, JSON, and RPC (see [Modes](#modes)).
+- parallel session tabs in the TUI, named from your first prompt (`/rename` to change, no tab limit; at most 3 working at once).
+- token saver: caveman mode, tool-output compaction, context-mode for jumbo output, and `.zotignore`; see [Token saver](#token-saver).
 - built-in telegram bot — upgraded in this fork with live progress, a full command menu, and in-bot provider/model/session management; see [Telegram bot](#telegram-bot).
 - built-in whatsapp bot — linked-device daemon (QR or pairing-code setup), same commands as Telegram; see [WhatsApp bot](#whatsapp-bot).
 - extensions in any language via subprocess + json-rpc. None installed by default; opt in with `zot ext install` or `zot --ext`. See [docs/extensions.md](docs/extensions.md).
@@ -43,10 +45,10 @@ curl -fsSL https://raw.githubusercontent.com/XLawXD0/zot/main/install.sh | bash
 Detects your OS and architecture, downloads the latest release from this fork, verifies the SHA-256 against the release's `checksums.txt`, extracts the binary, and drops it in `/usr/local/bin`, `~/.local/bin`, or `~/bin`, whichever is writable first. On Termux (Android) it picks the android build instead — the linux build crashes there because Android's seccomp policy blocks the `faccessat2` syscall Go uses. Pass a version or prefix to pin:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/XLawXD0/zot/main/install.sh | bash -s -- v0.0.2 ~/bin
+curl -fsSL https://raw.githubusercontent.com/XLawXD0/zot/main/install.sh | bash -s -- v0.0.5 ~/bin
 ```
 
-> **Releases:** the one-liner downloads from this fork's [releases page](https://github.com/XLawXD0/zot/releases). The latest release is `v0.0.2`.
+> **Releases:** the one-liner downloads from this fork's [releases page](https://github.com/XLawXD0/zot/releases). The latest release is `v0.0.5`.
 
 Supported devices (every release ships a binary for each of these):
 
@@ -448,6 +450,7 @@ Print-mode stats contain `provider`, `model`, `prompt_tokens`, `reasoning_tokens
 | `--append-system-prompt <text>` | Append text to the system prompt (repeatable). |
 | `--caveman` | Ultra-compact answers to save output tokens (also `ZOT_CAVEMAN=1`; see Token saver). |
 | `--append-compaction-prompt <text>` | Append compaction instructions after `$ZOT_HOME/COMPACT.md` (repeatable). |
+| `--temperature <n>` | Sampling temperature, 0 to 2 (omit for the provider default). |
 | `--reasoning off\|minimum\|low\|medium\|high\|xhigh\|max` | Set the reasoning level on supported models (default: off). `max` is a separate opt-in tier above `xhigh`. |
 | `--show-reasoning` | Show live reasoning and retain a compact tail before each reply in interactive mode. Explicitly opt in to `reasoning_delta` events in JSON/RPC mode. Does not change reasoning effort. |
 | `--stats <path>` | With `-p`/`--print`, write generation statistics as JSON. |
@@ -461,9 +464,9 @@ Print-mode stats contain `provider`, `model`, `prompt_tokens`, `reasoning_tokens
 | `--tools <csv>` | Only enable the listed tools. |
 | `--max-steps <n>` | Cap agent loop iterations (default 50). |
 | `-e`, `--ext <path>` | Load an extension from `<path>` for this run (repeatable; wins against installed extensions of the same name). |
-| `--no-ext` | Skip extension discovery for this run. `--ext` still works on top, so `--no-ext --ext ./x` runs only `x`. Built-in MCP is unaffected. |
+| `--no-ext`, `--no-extensions` | Skip extension discovery for this run. `--ext` still works on top, so `--no-ext --ext ./x` runs only `x`. Built-in MCP is unaffected. |
 | `--no-mcp` | Skip built-in MCP servers for this run. |
-| `--no-skill` | Disable all skills, including built-ins. No `skill` tool is registered and the system prompt has no skill manifest. |
+| `--no-skill`, `--no-skills` | Disable all skills, including built-ins. No `skill` tool is registered and the system prompt has no skill manifest. |
 | `--no-context-files`, `-nc` | Disable discovery and loading of global and project `AGENTS.md` files. |
 | `--no-yolo` | Confirm every tool call before it runs (interactive TUI only). A dialog shows the tool name and a one-line preview of its args, while edit calls show the proposed diff in the tool panel, with four choices: yes, yes-always-this-tool-this-session, yes-always-this-session, no. Press `/` while the dialog is focused to run a slash command first; closing its input or child dialog returns to the pending confirmation. Ignored with a stderr warning in print / json / rpc modes, where tools still run freely so scripts and automation keep working. |
 
