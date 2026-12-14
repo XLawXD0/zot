@@ -446,6 +446,7 @@ Print-mode stats contain `provider`, `model`, `prompt_tokens`, `reasoning_tokens
 | `--insecure` | Skip TLS certificate verification for the explicit `--base-url` endpoint or a `baseUrl` defined for a user model in `models.json` (self-signed local/internal inference servers). Built-in providers, auth, and model discovery keep normal TLS verification. |
 | `--system-prompt <text>` | Replace the default system prompt for this run (also overrides `$ZOT_HOME/SYSTEM.md`; pass `""` for no built-in identity). |
 | `--append-system-prompt <text>` | Append text to the system prompt (repeatable). |
+| `--caveman` | Ultra-compact answers to save output tokens (also `ZOT_CAVEMAN=1`; see Token saver). |
 | `--append-compaction-prompt <text>` | Append compaction instructions after `$ZOT_HOME/COMPACT.md` (repeatable). |
 | `--reasoning off\|minimum\|low\|medium\|high\|xhigh\|max` | Set the reasoning level on supported models (default: off). `max` is a separate opt-in tier above `xhigh`. |
 | `--show-reasoning` | Show live reasoning and retain a compact tail before each reply in interactive mode. Explicitly opt in to `reasoning_delta` events in JSON/RPC mode. Does not change reasoning effort. |
@@ -560,6 +561,15 @@ PowerShell execution prefers `pwsh.exe` on `PATH`, falling back to `powershell.e
 The tool accepts `command` and an optional `timeout` in seconds, with merged streaming stdout/stderr, exit status, and the same output limits as `bash`. On Windows, cancellation terminates the shell and bounds output draining, but does not guarantee termination of descendant processes.
 
 PowerShell is blocked while `/jail` is active because the existing shell checks do not parse PowerShell syntax. Packaged agents require `permissions.bash.mode: "ask"` (launch-time consent); `none`, `allowlist`, and unknown modes deny PowerShell execution. Bash allowlists are not applied to PowerShell.
+
+## Token saver
+
+Four token-saving features keep quota for real work instead of log noise and filler. They are on by default where safe; see [docs/token-saver.md](docs/token-saver.md).
+
+- **Caveman mode** (`--caveman` or `ZOT_CAVEMAN=1`): answers go ultra-compact, straight to the technical core — no opening pleasantries, no filler, no unrequested explanations. Code, commands, file paths, and error messages stay exact and complete.
+- **Tool-output compaction**: tool output is compacted before it enters the context window. Repeated lines are deduped (`×N`), blank runs collapse, and long logs are middle-cut to about 4,000 characters keeping head and tail. Disable with `ZOT_TOKEN_SAVER=0`.
+- **Context-mode**: tool or MCP output over 20,000 characters is saved to a sandbox file (`$TMPDIR/zot-token-saver/`) and only a summary — size, line count, head/tail, error lines, and the file path — enters context. The model reads slices of the file on demand instead of carrying the whole output.
+- **`.zotignore`**: honored alongside `.gitignore` when the agent scans files. Put heavy directories (`node_modules/`, `.next/`, `dist/`, `build/`) there to block them from scans. Skills stay modular `SKILL.md` files, loaded only when relevant instead of all at session start.
 
 ## Modes
 
