@@ -101,6 +101,14 @@ zot tells you when a new version of this fork is out, and updating takes one com
 
 > **Do not update from upstream.** The upstream installer (`zot.sh`) and upstream releases are plain zot without this fork's Telegram work — installing them replaces the fork build and you lose the Telegram commands, the progress display, and `/tgbot`. Always update from this fork.
 
+### What's new in v0.0.7
+
+- **Terminal look:** OpenCode-style welcome with a blue block logo, dark input box with an accent bar, `Build · model · provider` footer inside the box, and a `path:branch` status bar.
+- **Cursor fix:** the text cursor blinks and tracks typing again instead of sticking to the left edge.
+- **Session lock takeover:** if an SSH drop leaves a session locked by an orphaned zot process, the next start terminates it and takes the session over instead of failing with "session is already open in another writer".
+- **Telegram bot:** operator panel on `/start`, reasoning and queue menus, per-tool activity cards (Write/Read/Edit/Bash) with real diffs, and rich-message replies with large headings and COPY CODE buttons under short code blocks.
+- **Log safety:** bot tokens are redacted from Telegram error logs.
+
 ## Authenticate
 
 The easiest way is to just run `zot` and type `/login`. The TUI opens even without credentials. API keys are entered directly in a hidden terminal input, including over SSH. Subscription login uses the provider's browser or device-code flow.
