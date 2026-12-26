@@ -123,13 +123,44 @@ func TestMarkdownToWidgetsIncompressibleChunking(t *testing.T) {
 			t.Errorf("widget %d height = %d, over limit", i, w.Height)
 		}
 	}
-	// No content lost: every widget body is a slice of the blob.
-	joined := ""
+	// No content lost: stripping tags from every widget and joining
+	// must reproduce the blob exactly (split points and highlight
+	// spans make substring checks unreliable).
+	var joined strings.Builder
 	for _, w := range widgets {
-		joined += w.HTML
+		rest := w.HTML
+		for {
+			start := strings.Index(rest, "<pre")
+			if start < 0 {
+				break
+			}
+			rest = rest[start:]
+			end := strings.Index(rest, "</pre>")
+			if end < 0 {
+				break
+			}
+			joined.WriteString(stripTags(rest[:end]))
+			rest = rest[end:]
+		}
 	}
-	if !strings.Contains(joined, blob[:100]) || !strings.Contains(joined, blob[len(blob)-100:]) {
-		t.Errorf("blob head/tail missing after split")
+	if joined.String() != blob {
+		t.Errorf("blob missing after split")
 	}
 	_ = utf8.RuneCountInString
+}
+
+func stripTags(s string) string {
+	var b strings.Builder
+	inTag := false
+	for _, r := range s {
+		switch {
+		case r == '<':
+			inTag = true
+		case r == '>':
+			inTag = false
+		case !inTag:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
