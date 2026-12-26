@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -47,7 +48,9 @@ func TestSessionLockContentionNamesOwnerPID(t *testing.T) {
 	if !errors.Is(err, ErrSessionInUse) {
 		t.Fatalf("second acquire err = %v, want ErrSessionInUse", err)
 	}
-	if !strings.Contains(err.Error(), "pid") {
+	// Windows byte-range locks block reading the owner record from the
+	// locked file, so the pid can only be named on Unix.
+	if runtime.GOOS != "windows" && !strings.Contains(err.Error(), "pid") {
 		t.Fatalf("contention error should name owner pid: %v", err)
 	}
 }
