@@ -1169,7 +1169,7 @@ func (r Resolved) NewClient() provider.Client {
 			case "google":
 				return wrap(provider.NewGeminiNamed(r.Provider, r.Credential, r.BaseURL))
 			default: // "openai"
-				return wrap(provider.NewOpenAICompat(r.Provider, r.Credential, r.BaseURL, ""))
+				return wrap(provider.NewOpenAICompatWithAuthHeader(r.Provider, r.Credential, r.BaseURL, "", cfg.AuthHeader))
 			}
 		}
 		if r.AuthMethod == "oauth" {

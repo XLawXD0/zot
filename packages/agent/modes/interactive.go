@@ -1757,9 +1757,33 @@ func (i *Interactive) redraw() {
 		edLines = tui.InputLines(i.cfg.Theme, edLines, cols)
 		inputCursorOffset = 1
 	case tui.InputStyleBlock:
-		edLines = tui.InputBlock(i.cfg.Theme, edLines, cols)
+		if i.ed.IsEmpty() && len(edLines) > 0 {
+			edLines[0] = i.cfg.Theme.FG256(i.cfg.Theme.Muted, `Ask anything... "Fix a TODO in the codebase"`)
+		}
+		footer := i.cfg.Theme.FG256(i.cfg.Theme.Accent, "Build") +
+			i.cfg.Theme.FG256(i.cfg.Theme.Muted, " · ") +
+			i.cfg.Theme.FG256(i.cfg.Theme.FG, i.cfg.Model) +
+			i.cfg.Theme.FG256(i.cfg.Theme.Muted, "  "+i.cfg.Provider)
+		if i.busy && busyPrefix != "" {
+			footer = busyPrefix + "  " + footer
+		}
+		edLines = tui.InputBlockFooter(i.cfg.Theme, edLines, footer, cols)
+		// Path/branch left, key hints right, under the box.
+		left := shortenHomePath(i.cfg.CWD)
+		if branch := gitBranchName(i.cfg.CWD); branch != "" {
+			left += ":" + branch
+		}
+		hints := "/ commands  ctrl+c exit"
+		gap := cols - len(left) - len(hints)
+		if gap < 2 {
+			gap = 2
+		}
+		edLines = append(edLines, i.cfg.Theme.FG256(i.cfg.Theme.Muted, left+strings.Repeat(" ", gap)+hints))
 		inputCursorOffset = 1
 		inputCursorColOffset = 2
+		// Model/provider/cwd now live in the box footer and the
+		// hint row; the separate status block would duplicate them.
+		statusLines = nil
 	}
 
 	// "Sliding in" chips for messages the user typed while a turn is

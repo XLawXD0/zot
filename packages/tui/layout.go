@@ -18,10 +18,12 @@ func NormalizeInputStyle(v string) string {
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case InputStyleLines, "line":
 		return InputStyleLines
-	case InputStyleBlock, "bubble", "boxed", "box":
-		return InputStyleBlock
-	default:
+	case InputStylePlain:
 		return InputStylePlain
+	default:
+		// Block is the default input look; plain must be chosen
+		// explicitly so an unset config gets the boxed editor.
+		return InputStyleBlock
 	}
 }
 
@@ -68,7 +70,7 @@ func InputBlock(th Theme, lines []string, width int) []string {
 		if visible < bubbleW {
 			content += strings.Repeat(" ", bubbleW-visible)
 		}
-		bg := sgrBGColor(th.UserBubbleBG)
+		bg := sgrBGColor(th.inputBG())
 		bar := bg + th.FG256(th.Accent, "▌ ")
 		body := bg + strings.ReplaceAll(content, reset, reset+bg) + reset
 		return bar + body
@@ -128,4 +130,17 @@ func hexByte(v int) string {
 		v = 255
 	}
 	return string([]byte{digits[v>>4], digits[v&0xf]})
+}
+
+// InputBlockFooter is InputBlock with a metadata row (mode, model,
+// provider) inside the box under the editor lines.
+func InputBlockFooter(th Theme, lines []string, footer string, width int) []string {
+	out := InputBlock(th, lines, width)
+	if footer == "" {
+		return out
+	}
+	// Replace the trailing blank row with the footer row.
+	footerLines := InputBlock(th, []string{footer}, width)
+	out[len(out)-1] = footerLines[1]
+	return out
 }

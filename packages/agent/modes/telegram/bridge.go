@@ -254,7 +254,7 @@ func (b *Bridge) sendToPaired(text, prefix string) {
 	}
 	for _, chunk := range bot.ChunkMessage(text, 4000) {
 		if err := b.Client.SendMessage(context.Background(), chatID, chunk, 0); err != nil {
-			fmt.Fprintln(stderr(), "telegram bridge: sendMessage:", err)
+			fmt.Fprintln(stderr(), "telegram bridge: sendMessage:", logLine(err, b.Config.BotToken))
 			return
 		}
 	}

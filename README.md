@@ -963,7 +963,7 @@ A top-level provider key that is not a built-in id defines a custom provider. Gi
 }
 ```
 
-Custom providers are first-class: they appear in `--list-models`, `/model`, and `/login`. `models.json` never stores secrets. For endpoints that require authentication, supply the key through `/login`, `--api-key`, or a derived environment variable in upper snake case (so `my-company` reads `MY_COMPANY_API_KEY`). Custom providers with a configured base URL also work without a key. For a keyless endpoint that must ignore an existing stored, environment, or CLI key, set `"auth": "none"` on its provider in `models.json`. This also disables credentials for model discovery. Only use this with trusted endpoints. Because many self-hosted gateways do not expose a model-list endpoint, custom provider keys are accepted and stored without a verification probe; an invalid key surfaces on the first model call.
+Custom providers are first-class: they appear in `--list-models`, `/model`, and `/login`. `models.json` never stores secrets. For endpoints that require authentication, supply the key through `/login`, `--api-key`, or a derived environment variable in upper snake case (so `my-company` reads `MY_COMPANY_API_KEY`). Custom providers with a configured base URL also work without a key. For a keyless endpoint that must ignore an existing stored, environment, or CLI key, set `"auth": "none"` on its provider in `models.json`. This also disables credentials for model discovery. Only use this with trusted endpoints. Some OpenAI-compatible gateways authenticate with a bare key header instead of `Authorization: Bearer`; set `"authHeader": "x-api-key"` on the provider to send the stored credential verbatim in that header (chat and model discovery), with no `Authorization` header. The key itself still comes from `/login`, `--api-key`, or the environment variable, never from `models.json`. Because many self-hosted gateways do not expose a model-list endpoint, custom provider keys are accepted and stored without a verification probe; an invalid key surfaces on the first model call.
 
 To retrieve this custom provider's key from a password manager, add a matching entry to `$ZOT_HOME/auth.json`:
 
@@ -1714,6 +1714,8 @@ Type `/telegram` in the running TUI to open a picker with **connect**, **disconn
 - `/telegram connect` / `/telegram disconnect` / `/telegram status` (or `/tg`) also work as direct commands without the picker.
 
 The daemon continues the TUI's open session (or the latest session when the TUI session file is locked, reading a snapshot of its history). Chat with it from Telegram; use `/telegram` or `/tgbot` in the TUI to stop it.
+
+Replies and per-tool activity cards are sent as Telegram HTML widgets (Bot API 10.4 `sendWidget`) so headings and code blocks render at full size with a language header and copy button; long replies split into several widgets. Widgets are private-chat only and arrive as protected content that cannot be forwarded. If a widget is rejected, delivery falls back to rich messages (the `rich_message.html` form first — with a COPY CODE button under code blocks of at most 256 characters and tool cards as collapsible details cards — then blocks, then markdown), then HTML, then plain text, logging each rejection reason.
 
 ### Standalone daemon
 

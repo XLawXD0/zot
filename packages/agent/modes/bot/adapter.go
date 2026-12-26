@@ -32,6 +32,14 @@ const (
 type SendOptions struct {
 	// ReplyToMessageID is an optional adapter-owned message identifier to anchor replies.
 	ReplyToMessageID string
+	// Markdown asks transports that support rich text (Telegram
+	// HTML) to render the markdown subset in the text.
+	Markdown bool
+	// ToolCard marks the text as a tool-card markdown message
+	// (first line is the title). Transports with a card form
+	// (Telegram rich HTML details/summary) may render it as a
+	// collapsible card; other paths send it as plain markdown.
+	ToolCard bool
 }
 
 // BotAdapter is the transport layer a concrete protocol must implement.

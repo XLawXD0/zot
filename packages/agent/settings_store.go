@@ -191,12 +191,8 @@ func (configSettingsStore) SetTUIInputStyle(style string) error {
 	if err != nil {
 		return err
 	}
-	style = tui.NormalizeInputStyle(style)
-	if style == tui.InputStylePlain {
-		cfg.TUIInputStyle = ""
-	} else {
-		cfg.TUIInputStyle = style
-	}
+	// Store plain explicitly: an empty value means the block default.
+	cfg.TUIInputStyle = tui.NormalizeInputStyle(style)
 	return SaveConfig(cfg)
 }
 

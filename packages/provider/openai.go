@@ -65,8 +65,12 @@ type openaiClient struct {
 	chatCompletionsPath string
 	name                string
 	oauth               bool // when true, apiKey actually holds an OAuth access token
-	headers             map[string]string
-	http                *http.Client
+	// authHeader, when non-empty, names the header that carries
+	// apiKey verbatim (e.g. "x-api-key") instead of the default
+	// "Authorization: Bearer <key>".
+	authHeader string
+	headers    map[string]string
+	http       *http.Client
 }
 
 // NewOpenAI creates an OpenAI client using an API key. baseURL may be empty.
@@ -672,7 +676,11 @@ func (c *openaiClient) Stream(ctx context.Context, req Request) (<-chan Event, e
 		httpReq.Header.Set("content-type", "application/json")
 		httpReq.Header.Set("accept", "text/event-stream")
 		if c.apiKey != "" {
-			httpReq.Header.Set("authorization", "Bearer "+c.apiKey)
+			if c.authHeader != "" {
+				httpReq.Header.Set(c.authHeader, c.apiKey)
+			} else {
+				httpReq.Header.Set("authorization", "Bearer "+c.apiKey)
+			}
 		}
 		for k, v := range c.headers {
 			httpReq.Header.Set(k, v)

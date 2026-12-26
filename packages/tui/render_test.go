@@ -278,3 +278,17 @@ func TestDrawLogInvalidationPreservesScrollbackSelection(t *testing.T) {
 		t.Fatalf("invalidation repaint erased scrollback and native selection: %q", got)
 	}
 }
+
+// With a pinned tab strip, the final cursor restore after repainting
+// the strip must land after the typed text, not column 1.
+func TestDrawLogTopBandRestoresEditorCursorColumn(t *testing.T) {
+	var buf bytes.Buffer
+	r := NewRenderer(&buf)
+	r.Resize(80, 24)
+	r.DrawLog([]string{"[1] session"}, []string{"hello"}, []string{"▌ hai"}, 0, 5)
+	out := buf.String()
+	// chat row + bottom row below the 1-row band: screen row 3, col 6.
+	if !strings.Contains(out, "\x1b[3;6H"+SeqShowCursor) {
+		t.Fatalf("final cursor restore missing/wrong; tail %q", out[max(0, len(out)-200):])
+	}
+}

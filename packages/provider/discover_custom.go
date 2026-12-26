@@ -60,7 +60,14 @@ func DiscoverCustomProvider(ctx context.Context, providerID, baseURL, apiKey str
 		return nil, err
 	}
 	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
+		// A provider configured with authHeader in models.json
+		// authenticates discovery the same way as chat: the stored
+		// credential verbatim in that header, no Bearer.
+		if cfg, ok := CustomProviders()[providerID]; ok && cfg.AuthHeader != "" && !cfg.NoAuth {
+			req.Header.Set(cfg.AuthHeader, apiKey)
+		} else {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
 	}
 	client := &http.Client{Timeout: 3 * time.Second}
 	resp, err := client.Do(req)

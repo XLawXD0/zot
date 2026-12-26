@@ -204,9 +204,12 @@ func (r *Runner) queuePrompt(channelID, messageID, prompt string, images []provi
 	if idle {
 		r.busy = true
 	}
+	position := len(r.queue)
 	r.mu.Unlock()
 	if idle {
 		go r.drainQueue()
+	} else if !btw {
+		r.reply(channelID, messageID, fmt.Sprintf("⏳ masuk antrean (#%d) — /queue untuk lihat, naikkan, atau hapus.", position))
 	}
 }
 
@@ -219,8 +222,12 @@ func (r *Runner) handleCommand(cmd Command, msg InboundMessage) {
 
 func (r *Runner) dispatchCommand(cmd Command, args []string, msg InboundMessage) {
 	switch cmd {
-	case CmdStart, CmdHelp:
+	case CmdStart:
+		r.sendStartPanel(msg.ChannelID)
+	case CmdHelp:
 		r.sendHelp(msg.ChannelID, msg.MessageID)
+	case CmdQueue:
+		r.sendQueue(msg.ChannelID)
 	case CmdMenu:
 		r.sendMenu(msg.ChannelID)
 	case CmdStatus:
@@ -291,6 +298,10 @@ func (r *Runner) handleCallback(msg InboundMessage) {
 			return
 		}
 		r.dispatchCommand(cmd, nil, msg)
+		return
+	}
+	if strings.HasPrefix(data, "q:") {
+		r.callbackQueue(msg, strings.TrimPrefix(data, "q:"))
 		return
 	}
 	if strings.HasPrefix(data, "a:") {
@@ -400,21 +411,29 @@ func (r *Runner) runTurn(ctx context.Context, t queuedTurn) {
 
 	var editor progressEditor
 	var progressMsgID int
-	progressLines := []string{"⏳ working…"}
+	// The progress message is only a status line (working/done)
+	// plus the streaming text preview. Tool activity is NOT listed
+	// here: every tool gets its own card/message, one by one,
+	// like the terminal transcript.
+	progressStatus := "⏳ working…"
 	var lastProgressSent string
 	var lastProgressEdit time.Time
 	if ed, ok := r.adapter.(progressEditor); ok {
-		if id, err := ed.SendWithID(context.Background(), t.channelID, progressLines[0], SendOptions{}); err == nil && id != 0 {
+		if id, err := ed.SendWithID(context.Background(), t.channelID, progressStatus, SendOptions{}); err == nil && id != 0 {
 			editor = ed
 			progressMsgID = id
-			lastProgressSent = progressLines[0]
+			lastProgressSent = progressStatus
 		}
 	}
-	addProgressLine := func(line string) {
-		progressLines = append(progressLines, line)
-		if len(progressLines) > 26 {
-			progressLines = append(progressLines[:1], progressLines[2:]...)
+	progressText := func() string {
+		text := progressStatus
+		if preview := strings.TrimSpace(replyBuilder.String()); preview != "" {
+			if runes := []rune(preview); len(runes) > 600 {
+				preview = "…" + string(runes[len(runes)-600:])
+			}
+			text += "\n\n" + preview
 		}
+		return text
 	}
 	updateProgress := func() {
 		if editor == nil || progressMsgID == 0 {
@@ -423,7 +442,7 @@ func (r *Runner) runTurn(ctx context.Context, t queuedTurn) {
 		if time.Since(lastProgressEdit) < time.Second {
 			return
 		}
-		text := strings.Join(progressLines, "\n")
+		text := progressText()
 		if text == lastProgressSent {
 			return
 		}
@@ -439,6 +458,7 @@ func (r *Runner) runTurn(ctx context.Context, t queuedTurn) {
 		switch e := ev.(type) {
 		case core.EvTextDelta:
 			replyBuilder.WriteString(e.Delta)
+			updateProgress()
 		case core.EvUsage:
 			r.mu.Lock()
 			if !e.Auxiliary && e.Usage.InputTokens > 0 {
@@ -460,23 +480,20 @@ func (r *Runner) runTurn(ctx context.Context, t queuedTurn) {
 			}
 			replyBuilder.Reset()
 		case core.EvToolCall:
-			if line := toolProgressLine(e); line != "" {
-				if editor != nil && progressMsgID != 0 {
-					addProgressLine(line)
-					updateProgress()
-				} else {
-					_ = r.adapter.Send(context.Background(), t.channelID, line, SendOptions{})
-				}
-			}
+			// No activity list: every tool gets its own card
+			// message when it finishes (EvToolResult below),
+			// one by one like the terminal.
 		case core.EvToolResult:
+			// Every finished tool call gets its own rich
+			// markdown card (name, argument, preview, ✓/❌),
+			// one message per tool like the terminal.
+			if card := toolCardMarkdown(e); card != "" {
+				_ = r.adapter.Send(context.Background(), t.channelID, card, SendOptions{Markdown: true, ToolCard: true})
+			}
 			switch e.Status {
 			case "failed", "timed_out", "blocked", "cancelled":
-				line := "❌ " + e.Name + ": " + e.Status
-				if editor != nil && progressMsgID != 0 {
-					addProgressLine(line)
-					updateProgress()
-				} else {
-					_ = r.adapter.Send(context.Background(), t.channelID, line, SendOptions{})
+				if toolCardMarkdown(e) == "" {
+					_ = r.adapter.Send(context.Background(), t.channelID, "❌ "+e.Name+": "+e.Status, SendOptions{})
 				}
 			}
 		case core.EvTurnEnd:
@@ -492,11 +509,11 @@ func (r *Runner) runTurn(ctx context.Context, t queuedTurn) {
 
 	if editor != nil && progressMsgID != 0 {
 		if turnErr != nil {
-			addProgressLine("❌ error: " + turnErr.Error())
+			progressStatus = "❌ error: " + turnErr.Error()
 		} else {
-			addProgressLine("✅ done")
+			progressStatus = "✅ done"
 		}
-		_ = editor.Edit(context.Background(), t.channelID, progressMsgID, strings.Join(progressLines, "\n"))
+		_ = editor.Edit(context.Background(), t.channelID, progressMsgID, progressStatus)
 	}
 
 	reply := strings.TrimSpace(lastAssistantText)
@@ -511,51 +528,9 @@ func (r *Runner) runTurn(ctx context.Context, t queuedTurn) {
 	}
 
 	// Adapter.Send is responsible for chunking to protocol limits.
-	if err := r.adapter.Send(context.Background(), t.channelID, reply, SendOptions{}); err != nil {
+	if err := r.adapter.Send(context.Background(), t.channelID, reply, SendOptions{Markdown: true}); err != nil {
 		fmt.Fprintln(stderr(), "bot: send reply:", err)
 	}
-}
-
-func toolProgressLine(e core.EvToolCall) string {
-	name := e.Name
-	if name == "" {
-		return ""
-	}
-	icon := "🔧"
-	switch name {
-	case "bash", "powershell":
-		icon = "⚙️"
-	case "read":
-		icon = "🔍"
-	case "edit", "write":
-		icon = "✏️"
-	}
-	arg := ""
-	if len(e.Args) > 0 {
-		var m map[string]json.RawMessage
-		if err := json.Unmarshal(e.Args, &m); err == nil {
-			for _, key := range []string{"command", "path", "file", "file_path", "filepath", "pattern", "url", "query", "input", "content"} {
-				if raw, ok := m[key]; ok {
-					var s string
-					if err := json.Unmarshal(raw, &s); err == nil {
-						if s = strings.TrimSpace(s); s != "" {
-							arg = s
-							break
-						}
-					}
-				}
-			}
-		}
-	}
-	if arg != "" {
-		arg = strings.ReplaceAll(arg, "\n", " ")
-		arg = strings.TrimSpace(arg)
-		if r := []rune(arg); len(r) > 120 {
-			arg = string(r[:120]) + "…"
-		}
-		return icon + " " + name + ": " + arg
-	}
-	return icon + " " + name
 }
 
 // cancelActiveTurn aborts the currently running turn, if any.
@@ -629,14 +604,109 @@ func menuButtons() []MenuButton {
 		{Text: "📖 Study", Data: "c:/study"},
 		{Text: "🧩 Skills", Data: "c:/skills"},
 		{Text: "⚙️ Settings", Data: "c:/settings"},
+		{Text: "🧠 Reasoning", Data: "c:/reasoning"},
+		{Text: "📥 Queue", Data: "c:/queue"},
 		{Text: "📊 Status", Data: "c:/status"},
 		{Text: "⏹ Stop", Data: "c:/stop"},
 	}
 }
 
+func (r *Runner) statusSnapshot() StatusSnapshot {
+	r.mu.Lock()
+	snap := StatusSnapshot{
+		Provider: r.cfg.Provider, Model: r.cfg.Model, CWD: r.cfg.CWD,
+		Busy: r.busy, Queued: len(r.queue), ContextUsed: r.lastCtxInput,
+		Subscription: r.cfg.AuthMethod == "oauth",
+	}
+	r.mu.Unlock()
+	if m, err := provider.FindModel(snap.Provider, snap.Model); err == nil {
+		snap.ContextMax = m.ContextWindow
+	}
+	if ag := r.CurrentAgent(); ag != nil {
+		snap.Usage = ag.Cost()
+	}
+	return snap
+}
+
+// sendStartPanel is the operator panel: live status plus inline
+// controls, instead of a wall of help text.
+func (r *Runner) sendStartPanel(channelID string) {
+	text := "🎛 zot operator\n" + FormatStatus(r.statusSnapshot()) +
+		"\n\nkirim pesan apa saja untuk mulai, atau pilih kontrol:"
+	if ms, ok := r.adapter.(menuSender); ok {
+		_, _ = ms.SendMenu(context.Background(), channelID, text, menuButtons(), 2)
+		return
+	}
+	r.reply(channelID, "", text+"\n/model, /sessions, /reasoning, /queue, /settings, /status, /stop")
+}
+
+func (r *Runner) sendQueue(channelID string) {
+	r.mu.Lock()
+	items := append([]queuedTurn(nil), r.queue...)
+	busy := r.busy
+	r.mu.Unlock()
+	if len(items) == 0 {
+		state := "idle"
+		if busy {
+			state = "working"
+		}
+		r.reply(channelID, "", "📥 antrean kosong — agent "+state+".")
+		return
+	}
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("📥 antrean (%d):", len(items)))
+	var buttons []MenuButton
+	for i, t := range items {
+		prompt := strings.Join(strings.Fields(t.prompt), " ")
+		if runes := []rune(prompt); len(runes) > 60 {
+			prompt = string(runes[:60]) + "…"
+		}
+		b.WriteString(fmt.Sprintf("\n%d. %s", i+1, prompt))
+		buttons = append(buttons,
+			MenuButton{Text: fmt.Sprintf("⬆️ %d", i+1), Data: fmt.Sprintf("q:up:%d", i+1)},
+			MenuButton{Text: fmt.Sprintf("🗑 %d", i+1), Data: fmt.Sprintf("q:del:%d", i+1)})
+	}
+	if ms, ok := r.adapter.(menuSender); ok {
+		_, _ = ms.SendMenu(context.Background(), channelID, b.String(), buttons, 2)
+		return
+	}
+	r.reply(channelID, "", b.String())
+}
+
+func (r *Runner) callbackQueue(msg InboundMessage, data string) {
+	action, num, ok := strings.Cut(data, ":")
+	n, err := strconv.Atoi(num)
+	if !ok || err != nil || n < 1 {
+		return
+	}
+	r.mu.Lock()
+	idx := n - 1
+	changed := false
+	if idx < len(r.queue) {
+		switch action {
+		case "del":
+			r.queue = append(r.queue[:idx], r.queue[idx+1:]...)
+			changed = true
+		case "up":
+			if idx > 0 {
+				item := r.queue[idx]
+				r.queue = append(r.queue[:idx], r.queue[idx+1:]...)
+				r.queue = append([]queuedTurn{item}, r.queue...)
+				changed = true
+			}
+		}
+	}
+	r.mu.Unlock()
+	if changed {
+		r.sendQueue(msg.ChannelID)
+	} else {
+		r.reply(msg.ChannelID, msg.MessageID, stalePickerText)
+	}
+}
+
 func (r *Runner) sendMenu(channelID string) {
 	if ms, ok := r.adapter.(menuSender); ok {
-		_, _ = ms.SendMenu(context.Background(), channelID, "Pilih command:", menuButtons(), 2)
+		_, _ = ms.SendMenu(context.Background(), channelID, "🎛 "+FormatStatus(r.statusSnapshot())+"\n\nPilih command:", menuButtons(), 2)
 		return
 	}
 	r.reply(channelID, "", "menu (tombol tidak didukung adapter ini):\n/model, /sessions, /new, /compact, /clear, /study, /skills, /settings, /status, /stop")

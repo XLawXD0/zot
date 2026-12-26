@@ -97,7 +97,7 @@ func (a *Adapter) Run(ctx context.Context,
 	}
 
 	if err := a.Client.SetMyCommands(ctx, defaultBotCommands); err != nil {
-		fmt.Fprintln(stderr(), "telegram: setMyCommands:", err)
+		fmt.Fprintln(stderr(), "telegram: setMyCommands:", logLine(err, a.Cfg.BotToken))
 	}
 
 	// Tell the owner the daemon is up, once per start. This sits
@@ -124,7 +124,7 @@ func (a *Adapter) notifyConnect(ctx context.Context) {
 		return
 	}
 	if err := a.Client.SendMessage(ctx, a.Cfg.AllowedUserID, bot.ConnectNotice(a.Provider, a.Model), 0); err != nil {
-		fmt.Fprintln(stderr(), "telegram: connect notice:", err)
+		fmt.Fprintln(stderr(), "telegram: connect notice:", logLine(err, a.Cfg.BotToken))
 	}
 }
 
@@ -146,7 +146,7 @@ func (a *Adapter) pollLoop(ctx context.Context,
 				return ctx.Err()
 			}
 
-			fmt.Fprintln(stderr(), "telegram: getUpdates error:", err)
+			fmt.Fprintln(stderr(), "telegram: getUpdates error:", logLine(err, a.Cfg.BotToken))
 
 			select {
 			case <-ctx.Done():
@@ -274,7 +274,7 @@ func (a *Adapter) handleUpdate(ctx context.Context, u Update,
 		if data, mime, err := a.download(ctx, largest.FileID, ""); err == nil {
 			images = append(images, provider.ImageBlock{MimeType: mime, Data: data})
 		} else {
-			fmt.Fprintln(stderr(), "telegram: download photo:", err)
+			fmt.Fprintln(stderr(), "telegram: download photo:", logLine(err, a.Cfg.BotToken))
 		}
 	}
 
@@ -308,6 +308,117 @@ func (a *Adapter) Send(ctx context.Context, channelID, text string, opts bot.Sen
 		}
 	}
 
+	if opts.Markdown {
+		// HTML widgets first (Bot API 10.4), in case Telegram
+		// re-enables them in production; they render the reference
+		// style at full size. The primary rich path is
+		// rich_message.html: blocks are accepted by the server but
+		// render small without code headers on the user's phone.
+		// Fallback chain: widget -> rich html -> rich blocks ->
+		// rich markdown -> HTML subset -> plain. Chunk fence-safely
+		// at 8000 runes so every fallback level covers the same text.
+		for ci, chunk := range bot.ChunkRichMarkdown(text, 8000) {
+			widgets := bot.MarkdownToWidgets(chunk, ci == 0)
+			widgetSent := 0
+			var widgetErr error
+			for _, w := range widgets {
+				if widgetErr = a.Client.SendWidget(ctx, chatID, w.HTML, w.Caption, replyTo); widgetErr != nil {
+					break
+				}
+				widgetSent++
+				replyTo = 0
+			}
+			if widgetErr == nil {
+				continue
+			}
+			if widgetSent > 0 {
+				fmt.Fprintln(stderr(), "telegram: widget rejected after partial send:", logLine(widgetErr, a.Cfg.BotToken))
+				return widgetErr
+			}
+			fmt.Fprintln(stderr(), "telegram: widget rejected, falling back to rich html:", logLine(widgetErr, a.Cfg.BotToken))
+			htmlSent := 0
+			var richHTMLErr error
+			// Tool cards render as a collapsible details card on
+			// this path only; every other fallback level sends
+			// the same markdown unwrapped. Continuation chunks
+			// of an oversized card keep the card title.
+			var htmlChunks []string
+			if opts.ToolCard && ci == 0 {
+				htmlChunks = bot.ToolCardToRichHTMLChunks(chunk, 8000)
+			} else if opts.ToolCard {
+				title := bot.ToolCardTitle(text)
+				for _, c := range bot.MarkdownToRichHTMLChunks(chunk, false, 8000) {
+					if c != "" {
+						htmlChunks = append(htmlChunks, bot.WrapRichHTMLDetails(c, title))
+					}
+				}
+			} else {
+				htmlChunks = bot.MarkdownToRichHTMLChunks(chunk, ci == 0, 8000)
+			}
+			for _, htmlChunk := range htmlChunks {
+				if htmlChunk == "" {
+					continue
+				}
+				if richHTMLErr = a.Client.SendRichHTML(ctx, chatID, htmlChunk, replyTo); richHTMLErr != nil {
+					break
+				}
+				htmlSent++
+				replyTo = 0
+			}
+			if richHTMLErr == nil {
+				continue
+			}
+			if htmlSent > 0 {
+				fmt.Fprintln(stderr(), "telegram: rich html rejected after partial send:", logLine(richHTMLErr, a.Cfg.BotToken))
+				return richHTMLErr
+			}
+			fmt.Fprintln(stderr(), "telegram: rich html rejected, falling back to rich blocks:", logLine(richHTMLErr, a.Cfg.BotToken))
+			blocks := bot.MarkdownToRichBlocks(chunk, ci == 0)
+			sent := 0
+			var blockErr error
+			for _, blockChunk := range bot.ChunkRichBlocks(blocks, 8000) {
+				if len(blockChunk) == 0 {
+					continue
+				}
+				if blockErr = a.Client.SendRichBlocks(ctx, chatID, blockChunk, replyTo); blockErr != nil {
+					break
+				}
+				sent++
+				replyTo = 0
+			}
+			if blockErr == nil {
+				continue
+			}
+			if sent > 0 {
+				// Part of the chunk already landed as blocks;
+				// resending it as markdown would duplicate it.
+				fmt.Fprintln(stderr(), "telegram: rich blocks rejected after partial send:", logLine(blockErr, a.Cfg.BotToken))
+				return blockErr
+			}
+			fmt.Fprintln(stderr(), "telegram: rich blocks rejected, falling back to markdown:", logLine(blockErr, a.Cfg.BotToken))
+			polished := bot.PolishRichMarkdown(chunk)
+			if err := a.Client.SendRichMessage(ctx, chatID, polished, replyTo); err == nil {
+				replyTo = 0
+				continue
+			} else {
+				fmt.Fprintln(stderr(), "telegram: rich markdown rejected, falling back to html:", logLine(err, a.Cfg.BotToken))
+			}
+			for _, sub := range bot.ChunkMessage(polished, 4000) {
+				if err := a.Client.SendMessageHTML(ctx, chatID, bot.MarkdownToTelegramHTML(sub), replyTo); err == nil {
+					replyTo = 0
+					continue
+				} else {
+					fmt.Fprintln(stderr(), "telegram: html rejected, falling back to plain:", logLine(err, a.Cfg.BotToken))
+				}
+				if err := a.Client.SendMessage(ctx, chatID, sub, replyTo); err != nil {
+					fmt.Fprintln(stderr(), "telegram: plain send failed:", logLine(err, a.Cfg.BotToken))
+					return err
+				}
+				replyTo = 0
+			}
+		}
+		return nil
+	}
 	for _, chunk := range bot.ChunkMessage(text, 4000) {
 		if err := a.Client.SendMessage(ctx, chatID, chunk, replyTo); err != nil {
 			return err

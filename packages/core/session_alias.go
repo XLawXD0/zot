@@ -126,11 +126,27 @@ func acquireSessionLock(path string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := lockSessionFile(lock); err != nil {
-		lock.Close()
-		return nil, fmt.Errorf("open session: %w", err)
+	for attempt := 0; ; attempt++ {
+		err = lockSessionFile(lock)
+		if err == nil {
+			writeLockOwner(lock)
+			return lock, nil
+		}
+		if !errors.Is(err, ErrSessionInUse) || attempt >= 2 {
+			lock.Close()
+			return nil, fmt.Errorf("open session: %w", err)
+		}
+		// SSH drops can leave an orphaned TUI holding the flock;
+		// reclaim from it, otherwise refuse naming the live owner.
+		reclaimed, ownerPID := reclaimStaleLockOwner(lock)
+		if !reclaimed {
+			lock.Close()
+			if ownerPID > 0 {
+				return nil, fmt.Errorf("open session: %w (pid %d)", ErrSessionInUse, ownerPID)
+			}
+			return nil, fmt.Errorf("open session: %w", ErrSessionInUse)
+		}
 	}
-	return lock, nil
 }
 
 func pruneEmptySession(path string) {

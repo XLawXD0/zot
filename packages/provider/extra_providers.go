@@ -30,14 +30,23 @@ import (
 // NewOpenAICompat is the shared constructor for OpenAI-completions clones.
 // Exported so build.go can instantiate clients for user-defined providers.
 func NewOpenAICompat(name, apiKey, baseURL, fallbackBaseURL string) Client {
+	return NewOpenAICompatWithAuthHeader(name, apiKey, baseURL, fallbackBaseURL, "")
+}
+
+// NewOpenAICompatWithAuthHeader is NewOpenAICompat for gateways that
+// authenticate with a bare key header (authHeader, e.g. "x-api-key")
+// instead of "Authorization: Bearer <key>". An empty authHeader keeps
+// the default Bearer behaviour exactly.
+func NewOpenAICompatWithAuthHeader(name, apiKey, baseURL, fallbackBaseURL, authHeader string) Client {
 	if baseURL == "" {
 		baseURL = fallbackBaseURL
 	}
 	return &openaiClient{
-		apiKey:  apiKey,
-		baseURL: strings.TrimRight(baseURL, "/"),
-		name:    name,
-		http:    &http.Client{Timeout: 0},
+		apiKey:     apiKey,
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		name:       name,
+		authHeader: authHeader,
+		http:       &http.Client{Timeout: 0},
 	}
 }
 

@@ -127,11 +127,11 @@ func (c *Client) GetMe(ctx context.Context) (*User, error) {
 	var resp apiResponse[User]
 
 	if err := c.call(ctx, "getMe", nil, &resp); err != nil {
-		return nil, err
+		return nil, c.sanitize(err)
 	}
 
 	if !resp.OK {
-		return nil, fmt.Errorf("getMe: %s", resp.Description)
+		return nil, c.sanitize(fmt.Errorf("getMe: %s", resp.Description))
 	}
 
 	return &resp.Result, nil
@@ -145,15 +145,15 @@ func (c *Client) DeleteWebhook(ctx context.Context, dropPendingUpdates bool) err
 	var resp apiResponse[bool]
 
 	if err := c.call(ctx, "deleteWebhook", body, &resp); err != nil {
-		return err
+		return c.sanitize(err)
 	}
 
 	if !resp.OK {
-		return fmt.Errorf("deleteWebhook: %s", resp.Description)
+		return c.sanitize(fmt.Errorf("deleteWebhook: %s", resp.Description))
 	}
 
 	if !resp.Result {
-		return fmt.Errorf("deleteWebhook: telegram did not remove the webhook")
+		return c.sanitize(fmt.Errorf("deleteWebhook: telegram did not remove the webhook"))
 	}
 
 	return nil
@@ -174,11 +174,11 @@ func (c *Client) GetUpdates(ctx context.Context, offset int64, timeoutSec int) (
 	var resp apiResponse[[]Update]
 
 	if err := c.call(ctx, "getUpdates?"+q.Encode(), nil, &resp); err != nil {
-		return nil, err
+		return nil, c.sanitize(err)
 	}
 
 	if !resp.OK {
-		return nil, fmt.Errorf("getUpdates: %s", resp.Description)
+		return nil, c.sanitize(fmt.Errorf("getUpdates: %s", resp.Description))
 	}
 
 	return resp.Result, nil
@@ -187,11 +187,97 @@ func (c *Client) GetUpdates(ctx context.Context, offset int64, timeoutSec int) (
 // SendMessage sends a plain-text reply.
 func (c *Client) SendMessage(ctx context.Context, chatID int64, text string, replyTo int) error {
 	_, err := c.SendMessageWithID(ctx, chatID, text, replyTo)
-	return err
+	return c.sanitize(err)
 }
 
 func (c *Client) SendMessageWithID(ctx context.Context, chatID int64, text string, replyTo int) (*Message, error) {
 	return c.SendMessageWithMarkup(ctx, chatID, text, replyTo, nil)
+}
+
+func (c *Client) SendMessageHTML(ctx context.Context, chatID int64, text string, replyTo int) error {
+	body := map[string]any{
+		"chat_id":    chatID,
+		"text":       text,
+		"parse_mode": "HTML",
+	}
+	if replyTo > 0 {
+		body["reply_to_message_id"] = replyTo
+	}
+	var resp apiResponse[Message]
+	if err := c.call(ctx, "sendMessage", body, &resp); err != nil {
+		return c.sanitize(err)
+	}
+	if !resp.OK {
+		return c.sanitize(fmt.Errorf("sendMessage: %s", resp.Description))
+	}
+	return nil
+}
+
+// SendRichMessage sends GitHub-flavoured markdown as a Telegram rich
+// message (Bot API 10.1+): headings, tables and language-tagged code
+// blocks render natively with syntax highlighting and a copy button.
+func (c *Client) SendRichMessage(ctx context.Context, chatID int64, markdown string, replyTo int) error {
+	return c.sendRich(ctx, chatID, map[string]any{"markdown": markdown}, replyTo)
+}
+
+// SendRichHTML sends rich HTML as a Telegram rich message
+// (rich_message.html, Bot API 10.1+). The html form is the primary
+// rich path: h1 headings and language-classed pre blocks are what
+// render at reference size with a code header on the user's phone.
+func (c *Client) SendRichHTML(ctx context.Context, chatID int64, htmlDoc string, replyTo int) error {
+	return c.sendRich(ctx, chatID, map[string]any{"html": htmlDoc}, replyTo)
+}
+
+// SendRichBlocks sends InputRichBlock JSON as a Telegram rich
+// message (Bot API 10.2+). The blocks form renders section headings
+// at their true size and pre blocks with a language header and copy
+// button, which the markdown form does not reliably do.
+func (c *Client) SendRichBlocks(ctx context.Context, chatID int64, blocks any, replyTo int) error {
+	return c.sendRich(ctx, chatID, map[string]any{"blocks": blocks}, replyTo)
+}
+
+func (c *Client) sendRich(ctx context.Context, chatID int64, richMessage map[string]any, replyTo int) error {
+	body := map[string]any{
+		"chat_id":      chatID,
+		"rich_message": richMessage,
+	}
+	if replyTo > 0 {
+		body["reply_to_message_id"] = replyTo
+	}
+	var resp apiResponse[Message]
+	if err := c.call(ctx, "sendRichMessage", body, &resp); err != nil {
+		return c.sanitize(err)
+	}
+	if !resp.OK {
+		return c.sanitize(fmt.Errorf("sendRichMessage: %s", resp.Description))
+	}
+	return nil
+}
+
+// SendWidget sends an HTML widget message (Bot API 10.4). Widgets
+// render at full fidelity (large headings, code headers) where rich
+// messages render small; production is private-chat only and the
+// message is protected content that cannot be forwarded. Height is
+// omitted so the app sizes the widget itself.
+func (c *Client) SendWidget(ctx context.Context, chatID int64, htmlDoc, caption string, replyTo int) error {
+	body := map[string]any{
+		"chat_id": chatID,
+		"html":    htmlDoc,
+	}
+	if caption != "" {
+		body["caption"] = caption
+	}
+	if replyTo > 0 {
+		body["reply_parameters"] = map[string]any{"message_id": replyTo}
+	}
+	var resp apiResponse[Message]
+	if err := c.call(ctx, "sendWidget", body, &resp); err != nil {
+		return c.sanitize(err)
+	}
+	if !resp.OK {
+		return c.sanitize(fmt.Errorf("sendWidget: %s", resp.Description))
+	}
+	return nil
 }
 
 func (c *Client) SendMessageWithMarkup(ctx context.Context, chatID int64, text string, replyTo int, markup any) (*Message, error) {
@@ -212,11 +298,11 @@ func (c *Client) SendMessageWithMarkup(ctx context.Context, chatID int64, text s
 	var resp apiResponse[Message]
 
 	if err := c.call(ctx, "sendMessage", body, &resp); err != nil {
-		return nil, err
+		return nil, c.sanitize(err)
 	}
 
 	if !resp.OK {
-		return nil, fmt.Errorf("sendMessage: %s", resp.Description)
+		return nil, c.sanitize(fmt.Errorf("sendMessage: %s", resp.Description))
 	}
 
 	return &resp.Result, nil
@@ -240,11 +326,11 @@ func (c *Client) EditMessageTextWithMarkup(ctx context.Context, chatID int64, me
 	var resp apiResponse[json.RawMessage]
 
 	if err := c.call(ctx, "editMessageText", body, &resp); err != nil {
-		return err
+		return c.sanitize(err)
 	}
 
 	if !resp.OK {
-		return fmt.Errorf("editMessageText: %s", resp.Description)
+		return c.sanitize(fmt.Errorf("editMessageText: %s", resp.Description))
 	}
 
 	return nil
@@ -260,11 +346,11 @@ func (c *Client) AnswerCallbackQuery(ctx context.Context, callbackQueryID, text 
 	var resp apiResponse[json.RawMessage]
 
 	if err := c.call(ctx, "answerCallbackQuery", body, &resp); err != nil {
-		return err
+		return c.sanitize(err)
 	}
 
 	if !resp.OK {
-		return fmt.Errorf("answerCallbackQuery: %s", resp.Description)
+		return c.sanitize(fmt.Errorf("answerCallbackQuery: %s", resp.Description))
 	}
 
 	return nil
@@ -276,11 +362,11 @@ func (c *Client) SetMyCommands(ctx context.Context, commands []BotCommand) error
 	var resp apiResponse[json.RawMessage]
 
 	if err := c.call(ctx, "setMyCommands", body, &resp); err != nil {
-		return err
+		return c.sanitize(err)
 	}
 
 	if !resp.OK {
-		return fmt.Errorf("setMyCommands: %s", resp.Description)
+		return c.sanitize(fmt.Errorf("setMyCommands: %s", resp.Description))
 	}
 
 	return nil
@@ -304,7 +390,7 @@ func (c *Client) SendPhoto(ctx context.Context, chatID int64, path, caption stri
 	f, err := openFile(path)
 
 	if err != nil {
-		return err
+		return c.sanitize(err)
 	}
 
 	defer f.Close()
@@ -322,11 +408,11 @@ func (c *Client) SendPhoto(ctx context.Context, chatID int64, path, caption stri
 	part, err := w.CreateFormFile("photo", lastPathElem(path))
 
 	if err != nil {
-		return err
+		return c.sanitize(err)
 	}
 
 	if _, err := io.Copy(part, f); err != nil {
-		return err
+		return c.sanitize(err)
 	}
 
 	w.Close()
@@ -334,7 +420,7 @@ func (c *Client) SendPhoto(ctx context.Context, chatID int64, path, caption stri
 	req, err := http.NewRequestWithContext(ctx, "POST", c.baseURL()+"/sendPhoto", &buf)
 
 	if err != nil {
-		return err
+		return c.sanitize(err)
 	}
 
 	req.Header.Set("content-type", w.FormDataContentType())
@@ -342,7 +428,7 @@ func (c *Client) SendPhoto(ctx context.Context, chatID int64, path, caption stri
 	resp, err := c.http.Do(req)
 
 	if err != nil {
-		return err
+		return c.sanitize(err)
 	}
 
 	defer resp.Body.Close()
@@ -350,7 +436,7 @@ func (c *Client) SendPhoto(ctx context.Context, chatID int64, path, caption stri
 	if resp.StatusCode >= 400 {
 		body, _ := io.ReadAll(resp.Body)
 
-		return fmt.Errorf("sendPhoto http %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return c.sanitize(fmt.Errorf("sendPhoto http %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
 	}
 
 	return nil
@@ -361,7 +447,7 @@ func (c *Client) SendDocument(ctx context.Context, chatID int64, path, caption s
 	f, err := openFile(path)
 
 	if err != nil {
-		return err
+		return c.sanitize(err)
 	}
 
 	defer f.Close()
@@ -379,11 +465,11 @@ func (c *Client) SendDocument(ctx context.Context, chatID int64, path, caption s
 	part, err := w.CreateFormFile("document", lastPathElem(path))
 
 	if err != nil {
-		return err
+		return c.sanitize(err)
 	}
 
 	if _, err := io.Copy(part, f); err != nil {
-		return err
+		return c.sanitize(err)
 	}
 
 	w.Close()
@@ -391,7 +477,7 @@ func (c *Client) SendDocument(ctx context.Context, chatID int64, path, caption s
 	req, err := http.NewRequestWithContext(ctx, "POST", c.baseURL()+"/sendDocument", &buf)
 
 	if err != nil {
-		return err
+		return c.sanitize(err)
 	}
 
 	req.Header.Set("content-type", w.FormDataContentType())
@@ -399,7 +485,7 @@ func (c *Client) SendDocument(ctx context.Context, chatID int64, path, caption s
 	resp, err := c.http.Do(req)
 
 	if err != nil {
-		return err
+		return c.sanitize(err)
 	}
 
 	defer resp.Body.Close()
@@ -407,7 +493,7 @@ func (c *Client) SendDocument(ctx context.Context, chatID int64, path, caption s
 	if resp.StatusCode >= 400 {
 		body, _ := io.ReadAll(resp.Body)
 
-		return fmt.Errorf("sendDocument http %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return c.sanitize(fmt.Errorf("sendDocument http %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
 	}
 
 	return nil
@@ -422,11 +508,11 @@ func (c *Client) GetFile(ctx context.Context, fileID string) (*File, error) {
 	var resp apiResponse[File]
 
 	if err := c.call(ctx, "getFile?"+q.Encode(), nil, &resp); err != nil {
-		return nil, err
+		return nil, c.sanitize(err)
 	}
 
 	if !resp.OK {
-		return nil, fmt.Errorf("getFile: %s", resp.Description)
+		return nil, c.sanitize(fmt.Errorf("getFile: %s", resp.Description))
 	}
 
 	return &resp.Result, nil
@@ -439,13 +525,13 @@ func (c *Client) DownloadFile(ctx context.Context, filePath string) ([]byte, err
 	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 
 	if err != nil {
-		return nil, err
+		return nil, c.sanitize(err)
 	}
 
 	resp, err := c.http.Do(req)
 
 	if err != nil {
-		return nil, err
+		return nil, c.sanitize(err)
 	}
 
 	defer resp.Body.Close()
@@ -476,13 +562,13 @@ func (c *Client) call(ctx context.Context, endpoint string, body map[string]any,
 	}
 
 	if err != nil {
-		return err
+		return c.sanitize(err)
 	}
 
 	resp, err := c.http.Do(req)
 
 	if err != nil {
-		return err
+		return c.sanitize(err)
 	}
 
 	defer resp.Body.Close()
@@ -494,7 +580,20 @@ func (c *Client) call(ctx context.Context, endpoint string, body map[string]any,
 		return fmt.Errorf("%s: empty response (status %d)", endpoint, resp.StatusCode)
 	}
 
-	return json.Unmarshal(respBody, out)
+	if err := json.Unmarshal(respBody, out); err != nil {
+		// A logical rejection (ok=false) may carry a result shape
+		// that does not fit T; surface Telegram's description
+		// instead of the unmarshal error so logs say why.
+		var probe struct {
+			OK          bool   `json:"ok"`
+			Description string `json:"description"`
+		}
+		if json.Unmarshal(respBody, &probe) == nil && !probe.OK && probe.Description != "" {
+			return c.sanitize(fmt.Errorf("%s: %s", endpoint, probe.Description))
+		}
+		return c.sanitize(err)
+	}
+	return nil
 }
 
 // small helpers kept here so api.go has no other deps.

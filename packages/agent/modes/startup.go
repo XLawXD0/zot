@@ -30,7 +30,7 @@ func (i *Interactive) showStartupChangelog(cl ChangelogPayload) {
 // persisted messages. The caller holds mu, just like buildChatLocked.
 func (i *Interactive) startupBlockLocked(cols int) []string {
 	showVersion := !i.welcomeStart.IsZero() && time.Since(i.welcomeStart) < welcomeVersionDuration
-	out := welcomeBanner(i.cfg.Theme, i.cfg.Version, showVersion)
+	out := welcomeBanner(i.cfg.Theme, i.cfg.Version, showVersion, cols)
 	out = append(out, renderUpdateBanner(i.cfg.Theme, i.updateInfo, cols)...)
 	cl := i.startupChangelog
 	if cl.Body != "" {

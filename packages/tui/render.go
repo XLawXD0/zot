@@ -953,14 +953,27 @@ func (r *Renderer) DrawLog(top, chat, bottom []string, cursorBottomRow, cursorCo
 			w.WriteString(SeqClearLine)
 			w.WriteString(line)
 		}
-		screenRow := r.logHardwareRow - r.logViewportTop + len(topFrame)
+		// Restore the *editor* cursor, not the diff's hardware row at
+		// column 1: with a pinned tab strip present this used to park
+		// the visible caret at the left edge of the input row no
+		// matter how much text was typed.
+		restoreRow := r.logHardwareRow
+		restoreCol := 1
+		if cursorTargetRow >= 0 && cursorTargetRow < len(lines) {
+			restoreRow = cursorTargetRow
+			restoreCol = cursorCol + 1
+		}
+		screenRow := restoreRow - r.logViewportTop + len(topFrame)
 		if screenRow < 0 {
 			screenRow = 0
 		}
 		if screenRow > r.rows-1 {
 			screenRow = r.rows - 1
 		}
-		w.WriteString(MoveTo(screenRow+1, 1))
+		w.WriteString(MoveTo(screenRow+1, restoreCol))
+		if cursorTargetRow >= 0 {
+			w.WriteString(SeqShowCursor)
+		}
 	}
 
 	w.WriteString(SeqSynchronizedOff)

@@ -376,3 +376,137 @@ func TestAdapterRunConnectNoticeFailureIsNotFatal(t *testing.T) {
 		t.Fatalf("API calls = %v, want getUpdates after a failed notice", calls)
 	}
 }
+
+// richSendRecorder records the form of each send attempt and fails
+// the forms named in failForms ("widget", "richhtml", "blocks",
+// "markdown", "html").
+func richSendRecorder(t *testing.T, failForms map[string]bool) (*Adapter, *[]string, *[]map[string]any) {
+	t.Helper()
+	var forms []string
+	var bodies []map[string]any
+	client := testClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		endpoint := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatal(err)
+		}
+		bodies = append(bodies, got)
+		form := "plain"
+		switch endpoint {
+		case "sendWidget":
+			form = "widget"
+		case "sendRichMessage":
+			rich, _ := got["rich_message"].(map[string]any)
+			if _, ok := rich["html"]; ok {
+				form = "richhtml"
+			} else if _, ok := rich["blocks"]; ok {
+				form = "blocks"
+			} else {
+				form = "markdown"
+			}
+		case "sendMessage":
+			if got["parse_mode"] == "HTML" {
+				form = "html"
+			}
+		default:
+			t.Fatalf("unexpected endpoint %q", endpoint)
+		}
+		forms = append(forms, form)
+		if failForms[form] {
+			return telegramResponse(`{"ok":false,"description":"rejected","result":false}`), nil
+		}
+		return telegramResponse(`{"ok":true,"result":{"message_id":1}}`), nil
+	}))
+	cfg := Config{BotToken: "test"}
+	return NewAdapter(client, &cfg, func(Config) error { return nil }), &forms, &bodies
+}
+
+func TestAdapterSendMarkdownPrefersWidget(t *testing.T) {
+	adapter, forms, bodies := richSendRecorder(t, nil)
+	err := adapter.Send(context.Background(), "42", "## Judul\n\n```\npm2 ls\n```", bot.SendOptions{Markdown: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(*forms, ",") != "widget" {
+		t.Fatalf("forms = %v, want [widget]", *forms)
+	}
+	htmlDoc, _ := (*bodies)[0]["html"].(string)
+	if !strings.Contains(htmlDoc, "<h1>Judul</h1>") {
+		t.Errorf("widget html missing h1: %s", htmlDoc)
+	}
+	if !strings.Contains(htmlDoc, "Bash") || !strings.Contains(htmlDoc, "COPY CODE") {
+		t.Errorf("widget html missing code header/copy: %s", htmlDoc)
+	}
+	if (*bodies)[0]["caption"] != "Judul" {
+		t.Errorf("caption = %v, want Judul", (*bodies)[0]["caption"])
+	}
+}
+
+func TestAdapterSendMarkdownWidgetRejectedFallsToRichHTML(t *testing.T) {
+	adapter, forms, bodies := richSendRecorder(t, map[string]bool{"widget": true})
+	err := adapter.Send(context.Background(), "42", "## Judul\n\n```\npm2 ls\n```", bot.SendOptions{Markdown: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(*forms, ",") != "widget,richhtml" {
+		t.Fatalf("forms = %v, want [widget richhtml]", *forms)
+	}
+	rich, _ := (*bodies)[1]["rich_message"].(map[string]any)
+	htmlDoc, _ := rich["html"].(string)
+	if !strings.Contains(htmlDoc, "<h1>Judul</h1>") {
+		t.Errorf("rich html missing h1: %s", htmlDoc)
+	}
+	if !strings.Contains(htmlDoc, `<pre><code class="language-bash">pm2 ls</code></pre>`) {
+		t.Errorf("rich html missing language-bash pre: %s", htmlDoc)
+	}
+}
+
+func TestAdapterSendMarkdownRichHTMLRejectedFallsToBlocks(t *testing.T) {
+	adapter, forms, bodies := richSendRecorder(t, map[string]bool{"widget": true, "richhtml": true})
+	err := adapter.Send(context.Background(), "42", "## Judul\n\n```\npm2 ls\n```", bot.SendOptions{Markdown: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(*forms, ",") != "widget,richhtml,blocks" {
+		t.Fatalf("forms = %v, want [widget richhtml blocks]", *forms)
+	}
+	rich, _ := (*bodies)[2]["rich_message"].(map[string]any)
+	blocks, _ := rich["blocks"].([]any)
+	if len(blocks) != 2 {
+		t.Fatalf("blocks = %v, want heading+pre", blocks)
+	}
+	head, _ := blocks[0].(map[string]any)
+	pre, _ := blocks[1].(map[string]any)
+	if head["type"] != "heading" || head["size"] != float64(1) {
+		t.Errorf("heading block = %v, want size 1", head)
+	}
+	if pre["type"] != "pre" || pre["language"] != "bash" {
+		t.Errorf("pre block = %v, want pre/bash", pre)
+	}
+}
+
+func TestAdapterSendMarkdownFallbackOrder(t *testing.T) {
+	adapter, forms, _ := richSendRecorder(t, map[string]bool{"widget": true, "richhtml": true, "blocks": true, "markdown": true, "html": true})
+	err := adapter.Send(context.Background(), "42", "## Judul\n\nteks", bot.SendOptions{Markdown: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(*forms, ","), "widget,richhtml,blocks,markdown,html,plain"; got != want {
+		t.Fatalf("fallback order = %s, want %s", got, want)
+	}
+}
+
+func TestAdapterSendMarkdownBlocksRejectedFallsToMarkdown(t *testing.T) {
+	adapter, forms, _ := richSendRecorder(t, map[string]bool{"widget": true, "richhtml": true, "blocks": true})
+	err := adapter.Send(context.Background(), "42", "halo", bot.SendOptions{Markdown: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(*forms, ","), "widget,richhtml,blocks,markdown"; got != want {
+		t.Fatalf("forms = %s, want %s", got, want)
+	}
+}

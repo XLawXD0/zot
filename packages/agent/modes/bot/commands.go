@@ -30,6 +30,7 @@ const (
 	CmdRename      Command = 28
 	CmdAddProvider Command = 29
 	CmdAddModel    Command = 30
+	CmdQueue       Command = 31
 )
 
 func ParseCommandArgs(text string) (Command, []string, bool) {
@@ -99,6 +100,8 @@ func ParseCommandArgs(text string) (Command, []string, bool) {
 		cmd = CmdAddProvider
 	case "/addmodel":
 		cmd = CmdAddModel
+	case "/queue":
+		cmd = CmdQueue
 	default:
 		return 0, nil, false
 	}

@@ -41,6 +41,13 @@ type UserProvider struct {
 	BaseURL string `json:"baseUrl,omitempty"`
 	API     string `json:"api,omitempty"`  // "openai" (default), "openai-responses", "anthropic", or "google"
 	Auth    string `json:"auth,omitempty"` // "none" disables credentials, including stored keys
+	// AuthHeader names the HTTP header that carries the stored
+	// credential instead of "Authorization: Bearer <key>", for
+	// OpenAI-compatible gateways that authenticate with a bare key
+	// header such as "x-api-key". The header value is the credential
+	// from auth.json (zot auth set <provider>), never a key written
+	// in models.json. Empty keeps the default Bearer behaviour.
+	AuthHeader string `json:"authHeader,omitempty"`
 	// Discover enables live model listing from the provider-level
 	// model-list endpoint. Off by default so existing custom
 	// providers never gain unexpected network traffic.
@@ -54,6 +61,10 @@ type CustomProviderConfig struct {
 	BaseURL string
 	API     string // "openai", "openai-responses", "anthropic", or "google"
 	NoAuth  bool   // explicitly configured for keyless access
+	// AuthHeader, when non-empty, is the header name that carries
+	// the stored credential verbatim (e.g. "x-api-key") instead of
+	// "Authorization: Bearer <key>".
+	AuthHeader string
 	// Discover reports whether live model discovery is enabled. It is
 	// only true when a provider-level BaseURL is present.
 	Discover bool
@@ -229,7 +240,7 @@ func LoadUserModelsWithWarnings(path string) ([]Model, []string) {
 		if prov.Auth != "" && prov.BaseURL == "" && !hasModelBaseURL {
 			warnings = append(warnings, fmt.Sprintf("models.json: provider %q sets auth without a baseUrl; ignored", providerName))
 		}
-		if prov.BaseURL != "" || prov.API != "" || hasModelBaseURL {
+		if prov.BaseURL != "" || prov.API != "" || prov.AuthHeader != "" || hasModelBaseURL {
 			auth := strings.ToLower(strings.TrimSpace(prov.Auth))
 			if auth != "" && auth != "none" {
 				warnings = append(warnings, fmt.Sprintf("models.json: provider %q has unknown auth %q; using credentials when available", providerName, prov.Auth))
@@ -255,11 +266,21 @@ func LoadUserModelsWithWarnings(path string) ([]Model, []string) {
 				warnings = append(warnings, fmt.Sprintf("models.json: provider %q has unknown api %q; defaulting to openai", providerName, prov.API))
 				api = "openai"
 			}
+			authHeader := strings.TrimSpace(prov.AuthHeader)
+			if authHeader != "" && !validAuthHeaderName(authHeader) {
+				warnings = append(warnings, fmt.Sprintf("models.json: provider %q has invalid authHeader %q; using Authorization Bearer", providerName, prov.AuthHeader))
+				authHeader = ""
+			}
+			if auth == "none" && authHeader != "" {
+				warnings = append(warnings, fmt.Sprintf("models.json: provider %q sets both auth none and authHeader; authHeader ignored", providerName))
+				authHeader = ""
+			}
 			providers[normalized] = CustomProviderConfig{
-				BaseURL:  prov.BaseURL,
-				API:      api,
-				NoAuth:   auth == "none",
-				Discover: discover,
+				BaseURL:    prov.BaseURL,
+				API:        api,
+				NoAuth:     auth == "none",
+				AuthHeader: authHeader,
+				Discover:   discover,
 			}
 		}
 
@@ -440,4 +461,23 @@ func SetUserModels(models []Model) {
 			active = append(active, um)
 		}
 	}
+}
+
+// validAuthHeaderName reports whether name is a legal HTTP header
+// field name (RFC 9110 token). Anything else in models.json would
+// produce a malformed request, so it is rejected with a warning and
+// the provider falls back to Authorization Bearer.
+func validAuthHeaderName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case strings.ContainsRune("!#$%&'*+-.^_`|~", r):
+		default:
+			return false
+		}
+	}
+	return true
 }

@@ -43,6 +43,7 @@ type Theme struct {
 	User         int            // label color for the user role
 	UserBubbleBG TerminalColor  // background tint behind user message rows
 	UserBubbleFG int            // foreground colour for user message rows
+	InputBG      *TerminalColor // editor block background; nil falls back to UserBubbleBG
 	Assistant    int            // label color for the zot role
 	Tool         int
 	ToolOut      int
@@ -187,9 +188,10 @@ var Dark = Theme{
 	Accent:            111,                  // soft blue
 	User:              180,                  // warm tan (unused now that the speaker label is gone, kept for skin compat)
 	UserBubbleBG:      ColorRGB(66, 69, 75), // #42454B
-	UserBubbleFG:      248,                  // slightly lighter grey for readability on #42454B
-	Assistant:         117,                  // bright cyan — the zot label color
-	Tool:              114,                  // green
+	InputBG:           &TerminalColor{Mode: terminalColorRGB, R: 34, G: 34, B: 34},
+	UserBubbleFG:      248, // slightly lighter grey for readability on #42454B
+	Assistant:         117, // bright cyan — the zot label color
+	Tool:              114, // green
 	ToolOut:           245,
 	Error:             203,
 	Warning:           214,
@@ -362,4 +364,11 @@ func itoa(n int) string {
 		n /= 10
 	}
 	return string(buf[i:])
+}
+
+func (t Theme) inputBG() TerminalColor {
+	if t.InputBG != nil {
+		return *t.InputBG
+	}
+	return t.UserBubbleBG
 }
